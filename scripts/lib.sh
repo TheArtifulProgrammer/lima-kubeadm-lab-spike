@@ -5,6 +5,8 @@
 #   OUT  is uploaded as the job artifact (logs, JSON results; nothing secret).
 #   WORK is never uploaded (SSH control sockets, known_hosts, kubeconfig copies, image tarballs).
 set -euo pipefail
+# Name the command and line when errexit ends a script, instead of a bare "exit code 1".
+trap 'echo "::error file=${0##*/},line=$LINENO::command failed (rc=$?): $BASH_COMMAND" >&2' ERR
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 : "${RUNNER_TEMP:=/tmp}"

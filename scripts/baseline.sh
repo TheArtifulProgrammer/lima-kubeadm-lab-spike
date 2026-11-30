@@ -44,7 +44,8 @@ rec BASE nodesMain "$(check_nodes cp cp w1 w2)"
 vt='{}'
 for n in cp w1 w2; do
   v=$(ssh_node "$n" sudo bash -s <"$ROOT/scripts/guest/vxlan-facts.sh" | kv2json)
-  peers=$(for p in cp w1 w2; do [ "$p" != "$n" ] && echo "${LABIP[$p]}"; done | sort | paste -sd, -)
+  # (an if, not "[ ] && echo": the loop's status feeds pipefail and would end the script)
+  peers=$(for p in cp w1 w2; do if [ "$p" != "$n" ]; then echo "${LABIP[$p]}"; fi; done | sort | paste -sd, -)
   vt=$(jq -c --arg n "$n" --argjson v "$v" --arg ip "${LABIP[$n]}" --arg peers "$peers" \
     '. + {($n): ($v + {localOk:($v.vxlan_local==$ip),
        linkOk:(($v.vxlan_link_ifindex // "")==($v.lab0_ifindex // "-") or ($v.lab0_ifindex // "")==""),
