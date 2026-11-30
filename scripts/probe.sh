@@ -15,18 +15,20 @@ CYCLES=${PROBE_CYCLES:-3}
 
 chk() { local s=$1 k=$2; shift 2; if "$@"; then rec "$s" "$k" true; else rec "$s" "$k" false; fi; }
 
+# run_step ID FN: runs FN in a subshell with errexit, logs it, records status; sets STEP_RC.
+# Never call it from an if/&&/|| context: bash then ignores errexit inside FN, even in a subshell.
+STEP_RC=0
 run_step() {
-  local id=$1 fn=$2 t rc
+  local id=$1 fn=$2 t
   t=$(now)
   echo "::group::$id ($fn)"
   set +e
   ( set -euo pipefail; "$fn" ) 2>&1 | tee "$OUT/logs/probe-$id.log"
-  rc=${PIPESTATUS[0]}
+  STEP_RC=${PIPESTATUS[0]}
   set -e
   echo "::endgroup::"
   rec "$id" seconds "$(since "$t")"
-  if [ "$rc" = 0 ]; then recs "$id" status ok; else recs "$id" status fail; echo "::warning::$id failed (rc=$rc)"; fi
-  return "$rc"
+  if [ "$STEP_RC" = 0 ]; then recs "$id" status ok; else recs "$id" status fail; echo "::warning::$id failed (rc=$STEP_RC)"; fi
 }
 
 # --------------------------------------------------------------------------------------------- P2 --
@@ -36,7 +38,7 @@ p2_lima() {
   lima network create sl1c --gateway 10.10.0.1/24
   lima network list --json >"$OUT/networks.json" || lima network list >"$OUT/networks.txt"
   cp "$LIMA_HOME/_config/networks.yaml" "$OUT/networks.yaml"
-  rec P2 networksYamlHasSocketVMNet "$(grep -q socketVMNet "$OUT/networks.yaml" && echo true || echo false)"
+  recs P2 networksYamlSocketVMNet "$(awk '$1=="socketVMNet:"{print $2}' "$OUT/networks.yaml")"
   for n in "${NODES[@]}"; do
     if ss -Hltn "sport = :${PORT[$n]}" | grep -q .; then echo "port ${PORT[$n]} busy"; return 4; fi
     create_inst "$n"
@@ -82,11 +84,8 @@ up() {
   recs P2 usernetUser "$(awk '/ usernet /{print $1; exit}' "$OUT/limactl-ps.txt")"
   recs P2 runnerUser "$(id -un)"
   rec P2 sudoCalls "$(wc -l <"$OUT/sudo-calls.log")"
-  # Tools for the network tests (arping, nc).
-  local pa pbb
-  ssh_node a "sudo apt-get -o DPkg::Lock::Timeout=180 -qq update && sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 -qqy install iputils-arping netcat-openbsd >/dev/null" & pa=$!
-  ssh_node b "sudo apt-get -o DPkg::Lock::Timeout=180 -qq update && sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 -qqy install iputils-arping netcat-openbsd >/dev/null" & pbb=$!
-  wait "$pa"; wait "$pbb"
+  # The tests need only what the cloud image ships (python3, nc, curl, ip); no guest apt.
+  for n in a b; do recs UP "tools.$n" "$(ssh_node "$n" 'for t in python3 nc curl ip; do command -v $t >/dev/null && printf "%s " $t; done')"; done
   for n in "${NODES[@]}"; do guest_facts "$n" >"$OUT/identity/$n-baseline.json"; cat "$OUT/identity/$n-baseline.json"; done
 }
 
@@ -119,10 +118,9 @@ p3a_eth0() {
 }
 
 ping_lab() { ssh_node "$1" ping -c "${3:-3}" -W 1 -I lab0 "$2"; }
-# arping_macs FROM TARGET_IP: distinct MACs that answered a broadcast ARP on lab0.
+# arping_macs FROM TARGET_IP: distinct MACs that answered broadcast ARP requests sent out of lab0.
 arping_macs() {
-  ssh_node "$1" sudo arping -b -c 3 -w 4 -I lab0 "$2" 2>&1 | tee -a "$OUT/logs/arping.txt" \
-    | grep -oiE 'reply from [0-9.]+ \[[0-9a-f:]{17}\]' | grep -oiE '[0-9a-f:]{17}' | tr 'A-F' 'a-f' | sort -u | paste -sd, -
+  ssh_node "$1" sudo python3 - lab0 "$2" "${LABIP[$1]}" 3 1 <"$ROOT/scripts/guest/arp-probe.py" 2>&1 | tee -a "$OUT/logs/arping.txt" | tail -n 1
 }
 
 p3b_lab0() {
@@ -200,6 +198,7 @@ p4_identity() {
   for n in "${NODES[@]}"; do
     recs P4 "machineId.$n" "$(fact "$n" machine_id)"
     recs P4 "productUuid.$n" "$(fact "$n" product_uuid)"
+    recs P4 "productUuidFile.$n" "$(fact "$n" product_uuid_file)"
     recs P4 "hostKeysSha.$n" "$(fact "$n" hostkeys_sha256)"
   done
   rec P4 machineIdsDistinct "$([ "$(fact a machine_id)" != "$(fact b machine_id)" ] && echo true || echo false)"
@@ -239,9 +238,9 @@ after_restore() {
       continue
     fi
     cm_open "$n" || true
-    pre=$(offset "$n")
-    step_clock "$n" 0
-    post=$(offset "$n")
+    pre=$(offset "$n" || echo "null null")
+    step_clock "$n" 0 || echo "::warning::clock step failed on $n"
+    post=$(offset "$n" || echo "null null")
     f=$(guest_facts "$n")
     cm_close "$n"
     echo "$f" >"$OUT/identity/$n-$label.json"
@@ -249,8 +248,8 @@ after_restore() {
       --argjson rc "$rc" --argjson s "$secs" --argjson w "$warn" --argjson ss "$sshs" --argjson st0 "$sshT0" \
       --arg pre "$pre" --arg post "$post" --arg nonce "$(cat "$WORK/nonce.$n")" \
       '{applyRc:$rc, applyS:$s, warnings:$w, ssh:true, sshWaitS:$ss, sshFromT0S:$st0,
-        offsetPreS:($pre|split(" ")[0]|tonumber), offsetPostS:($post|split(" ")[0]|tonumber),
-        offsetErrS:($post|split(" ")[1]|tonumber),
+        offsetPreS:($pre|split(" ")[0]|tonumber? // null), offsetPostS:($post|split(" ")[0]|tonumber? // null),
+        offsetErrS:($post|split(" ")[1]|tonumber? // null),
         bootIdSame:($f.boot_id==$b[0].boot_id), readyOk:($f.ready==$nonce), dirty:$f.dirty,
         hostnameSame:($f.hostname==$b[0].hostname), machineIdSame:($f.machine_id==$b[0].machine_id),
         hostKeysSame:($f.hostkeys_sha256==$b[0].hostkeys_sha256), eth0IpSame:($f.eth0_ip==$b[0].eth0_ip),
@@ -321,6 +320,9 @@ p6_power() {
   rec P6 hostKeyAfterRestart.a "$([ "$(keyscan_fp a)" = "$(grep '^sl1-a ' "$WORK/known_hosts" | ssh-keygen -lf - | awk '{print $2}')" ] && echo true || echo false)"
   rec P6 bootIdChangedAfterRestart.a "$([ "$(echo "$fa" | jq -r .boot_id)" != "$(jq -r .boot_id "$OUT/identity/a-presnap.json")" ] && echo true || echo false)"
   rec P6 hostnameAfterRestart.a "$([ "$(echo "$fa" | jq -r .hostname)" = "${NAME[a]}" ] && echo true || echo false)"
+  recs P6 lab0UnitAfterRestart.a "$(echo "$fa" | jq -r .lab0_unit)"
+  rec P6 lab0AfterRestart.a "$(echo "$fa" | jq --arg m "${LABMAC[a]}" --arg i "${LABIP[a]}/24" '.lab0_mac==$m and .lab0_ip==$i')"
+  chk P6 labPingAfterRestart ping_lab a 10.10.0.22 2
 
   # Power-on path: freshly booted VM, then loadvm of the running snapshot.
   local t0
@@ -339,14 +341,16 @@ p6_power() {
   start_inst a after-stopped-apply || true
   cp "$LIMA_HOME/a/serial.log" "$OUT/logs/serial-a-after-stopped-apply.log" 2>/dev/null || true
   local f ser
-  ser=$(grep -ciE 'recovery complete|recovering journal|orphan|fsck|EXT4-fs error' "$OUT/logs/serial-a-after-stopped-apply.log" 2>/dev/null || true)
+  ser=$(grep -ciE 'EXT4-fs .*(recovery complete|recovery required)' "$OUT/logs/serial-a-after-stopped-apply.log" 2>/dev/null || true)
   f=$(guest_facts a)
-  ssh_node a "sudo journalctl -k -b --no-pager | grep -iE 'EXT4-fs|recover|orphan|fsck' || true" >"$OUT/logs/fs-a-after-stopped-apply.txt"
+  ssh_node a "sudo journalctl -k -b --no-pager | grep -iE 'EXT4-fs|I/O error|orphan' || true" >"$OUT/logs/fs-a-after-stopped-apply.txt"
   rec P6 stoppedApplyBoot "$(jq -cn --argjson f "$f" --slurpfile b "$OUT/identity/a-presnap.json" --arg nonce "$(cat "$WORK/nonce.a")" \
-    --argjson fsMsgs "$(grep -ciE 'recovery complete|recovering journal|orphan|fsck|EXT4-fs error' "$OUT/logs/fs-a-after-stopped-apply.txt" || true)" \
+    --argjson fsMsgs "$(grep -ciE 'EXT4-fs .*(recovery complete|recovery required)' "$OUT/logs/fs-a-after-stopped-apply.txt" || true)" \
+    --argjson fsErr "$(grep -ciE 'EXT4-fs error|I/O error' "$OUT/logs/fs-a-after-stopped-apply.txt" || true)" \
     --argjson ser "${ser:-0}" \
     '{bootIdChanged:($f.boot_id!=$b[0].boot_id), readyOk:($f.ready==$nonce), dirty:$f.dirty, hostnameSame:($f.hostname==$b[0].hostname),
-      hostKeysSame:($f.hostkeys_sha256==$b[0].hostkeys_sha256), fsRecoveryLinesJournal:$fsMsgs, fsRecoveryLinesSerial:$ser}')"
+      hostKeysSame:($f.hostkeys_sha256==$b[0].hostkeys_sha256), journalReplayLines:$fsMsgs, journalReplayLinesSerial:$ser,
+      fsErrorLines:$fsErr, lab0Ok:($f.lab0_mac==$b[0].lab0_mac and $f.lab0_ip==$b[0].lab0_ip), lab0Unit:$f.lab0_unit}')"
   rec P6 startAfterStoppedApplyS "$(awk '$1=="a" && $2=="after-stopped-apply"{print $3}' "$OUT/start.txt" | tail -1)"
 
   # A snapshot created and applied while stopped.
@@ -410,20 +414,19 @@ ram() {
 if [ "$(jq -r '.kvm.qmpEnabled' "$OUT/kvm.json" 2>/dev/null)" != true ]; then
   echo "::error::KVM not usable on this runner; the probe records facts only (no VMs under TCG)"
   rec P1 kvmUsable false
-  run_step P2 p2_lima || true
+  run_step P2 p2_lima
   exit 0
 fi
 rec P1 kvmUsable true
 
-run_step P2 p2_lima || { echo "::error::P2 failed; no VMs"; exit 0; }
-run_step UP up || { echo "::error::VM bring-up failed"; exit 0; }
+run_step P2 p2_lima
+if [ "$STEP_RC" != 0 ]; then echo "::error::P2 failed; no VMs"; exit 0; fi
+run_step UP up
+if [ "$STEP_RC" != 0 ]; then echo "::error::VM bring-up failed"; exit 0; fi
 for s in "P3a p3a_eth0" "P3b p3b_lab0" "P3c p3c_flux" "P3d p3d_vxlan" "P3e p3e_alias" \
-         "P3f p3f_host_route" "P3g p3g_host_loopback" "P4 p4_identity" "P7 p7_leases"; do
+         "P3f p3f_host_route" "P3g p3g_host_loopback" "P4 p4_identity" "P7 p7_leases" \
+         "P5 p5_snapshots" "P6 p6_power" "P8 p8_traffic" "RAM ram"; do
   # shellcheck disable=SC2086
-  run_step $s || true
+  run_step $s
 done
-run_step P5 p5_snapshots || true
-run_step P6 p6_power || true
-run_step P8 p8_traffic || true
-run_step RAM ram || true
 exit 0

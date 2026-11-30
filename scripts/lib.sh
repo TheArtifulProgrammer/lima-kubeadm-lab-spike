@@ -121,8 +121,10 @@ inst_status() { lima list --json "$1" 2>/dev/null | jq -r '.status' | head -1; }
 driver_pid() { lima list --json "$1" 2>/dev/null | jq -r '.driverPID // 0' | head -1; }
 
 # create INST: one Lima instance from lima/node.yaml with per-node --set overrides.
+# With LAB_NET other than macvlan, no lab0 is created and the lab address lives on eth0.
 create_inst() {
-  local n=$1
+  local n=$1 lip=${LABIP[$1]} lmac=${LABMAC[$1]}
+  if [ "${LAB_NET:-macvlan}" != macvlan ]; then lip=""; lmac=""; fi
   lima create --name "$n" \
     --set ".cpus = ${CPUS[$n]}" \
     --set ".memory = \"${MEM[$n]}MiB\"" \
@@ -131,8 +133,8 @@ create_inst() {
     --set ".networks[0].lima = \"${NET[$n]}\"" \
     --set ".networks[0].macAddress = \"${CANARY[$n]}\"" \
     --set ".param.NODE_NAME = \"${NAME[$n]}\"" \
-    --set ".param.LAB_IP = \"${LABIP[$n]}\"" \
-    --set ".param.LAB_MAC = \"${LABMAC[$n]}\"" \
+    --set ".param.LAB_IP = \"$lip\"" \
+    --set ".param.LAB_MAC = \"$lmac\"" \
     --set ".param.LAB_HOSTS = \"${LAB_HOSTS}\"" \
     "$ROOT/lima/node.yaml"
 }
@@ -176,6 +178,8 @@ ssh_node() {
 }
 # ControlMaster per node, opened after SSH answers and closed before any snapshot apply.
 cm_open() {
+  ssh -o ControlPath="$WORK/cm/$1" -O check 127.0.0.1 >/dev/null 2>&1 && return 0
+  rm -f "$WORK/cm/$1"
   ssh_base
   timeout 20 ssh "${SSH[@]}" -o HostKeyAlias="sl1-$1" -p "${PORT[$1]}" -o ControlMaster=yes \
     -o ControlPath="$WORK/cm/$1" -o ControlPersist=600 -fN 127.0.0.1 >>"$OUT/logs/cm.log" 2>&1
@@ -246,3 +250,27 @@ vmstate_bytes() { qemu-img info -U --output=json "$LIMA_HOME/$1/disk" | jq --arg
 disk_bytes() { qemu-img info -U --output=json "$LIMA_HOME/$1/disk" | jq '."actual-size" // 0'; }
 
 summary() { if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then cat >>"$GITHUB_STEP_SUMMARY"; else cat; fi; }
+
+# ------------------------------------------------------------------ full run ---
+# load_config: read $OUT/config.json (written by vms-up.sh) and set the topology.
+load_config() {
+  local c="$OUT/config.json"
+  PROFILE=$(jq -r .profile "$c"); LAB_NET=$(jq -r .labNet "$c"); RECIPE=$(jq -r .recipe "$c")
+  DWELL=$(jq -r .dwell "$c"); KUBE_VERSION=$(jq -r .kubeVersion "$c"); KUBE_APT=$(jq -r .kubeApt "$c")
+  CANAL=$(jq -r .canal "$c"); NET_GW=$(jq -r .netGateway "$c")
+  topo_full "$PROFILE"
+  if [ "$LAB_NET" = macvlan ]; then LAB_IFACE=lab0; else LAB_IFACE=eth0; fi
+  if [ "${OPS_K8S:-1}" = 1 ]; then CLUSTERS=(cp ops); else CLUSTERS=(cp); fi
+  MAIN=(cp w1 w2)
+}
+# kc CLUSTER kubectl-args...: kubectl on a control plane over its ControlMaster.
+kc() { local c=$1; shift; ssh_cm "$c" sudo kubectl --kubeconfig /etc/kubernetes/admin.conf "$@"; }
+# aged_for CYCLE: seconds to add to the clock step, from AGED="19:86400,20:604800".
+aged_for() { tr ',' '\n' <<<"${AGED:-}" | awk -F: -v i="$1" '$1==i{print $2; f=1} END{if(!f) print 0}'; }
+# par FN ARGS... over NODES in parallel; fails if any fails.
+par_nodes() {
+  local fn=$1 n rc=0 pids=(); shift
+  for n in "${NODES[@]}"; do "$fn" "$n" "$@" & pids+=($!); done
+  for n in "${pids[@]}"; do wait "$n" || rc=1; done
+  return "$rc"
+}

@@ -38,7 +38,7 @@ jq -n --arg kernel "$kernel" --arg pool "$pool" --arg cpu "$cpu" --arg vendor "$
   --argjson kvmPresent "$([ -e /dev/kvm ] && echo true || echo false)" \
   --arg imageOS "${ImageOS:-}" --arg imageVersion "${ImageVersion:-}" \
   --arg label "${RUNNER_LABEL:-}" --arg rootFreeG "$(df -BG --output=avail / | tail -1 | tr -dc 0-9)" \
-  --arg mntFreeG "$(df -BG --output=avail /mnt 2>/dev/null | tail -1 | tr -dc 0-9)" \
+  --arg mntFreeG "$(mountpoint -q /mnt && df -BG --output=avail /mnt | tail -1 | tr -dc 0-9)" \
   '{label:$label, kernel:$kernel, pool:$pool, cpu:$cpu, vendor:$vendor, nproc:$nproc, memMiB:$memMiB,
     swapMiB:$swapMiB, virtFlags:$virtFlags, nested:$nested, kvm:{present:$kvmPresent, ls:$kvm},
     image:{os:$imageOS, version:$imageVersion}, diskBefore:{rootFreeGiB:($rootFreeG|tonumber? // null),

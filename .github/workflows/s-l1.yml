@@ -1,0 +1,134 @@
+name: s-l1
+# The full experiment: 4 Lima VMs (main cluster cp/w1/w2 + single-node ops cluster), 20 warm restores,
+# then power-on and cold cycles. Criterion failures are data; the job fails only on RED or on an
+# infrastructure fault. Start it with: gh workflow run s-l1.yml
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: Runner label (never ubuntu-latest)
+        type: string
+        default: ubuntu-24.04
+      profile:
+        description: VM sizes (auto = lite on 4 vCPU / 16 GB, else small)
+        type: choice
+        options: [auto, lite, standard, small]
+        default: auto
+      lab_net:
+        description: Lab network design (A macvlan, B eth0 alias, C pinned DHCP)
+        type: choice
+        options: [macvlan, eth0-alias, dhcp-pinned]
+        default: macvlan
+      recipe:
+        description: Reset recipe (A = apply + clock step, B = A + kubelet restart)
+        type: choice
+        options: [A, B]
+        default: A
+      cycles:
+        description: Warm restore cycles
+        type: string
+        default: '20'
+      aged:
+        description: 'Cycles whose clock step adds seconds, cycle:seconds,...'
+        type: string
+        default: '19:86400,20:604800'
+      extra_cycles:
+        description: 'Power-on and cold cycles, poweron,cold'
+        type: string
+        default: '2,2'
+      dwell:
+        description: Seconds of dirtying before each warm restore
+        type: string
+        default: '20'
+      versions:
+        description: 'kubernetes,apt package,canal'
+        type: string
+        default: '1.37.3,1.37.3-1.1,3.32.2'
+      lima:
+        description: 'Lima version,sha256 of the Linux-x86_64 archive'
+        type: string
+        default: '2.3.0,cc8ba97f1c801b899f7c9eda9919dfc4ce4fa2c140c53e5add15aa2d0a1936f9'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: s-l1
+  cancel-in-progress: false
+
+jobs:
+  s-l1:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 240
+    env:
+      RUNNER_LABEL: ${{ inputs.runner }}
+      REQUIRE_KVM: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate inputs
+        id: cfg
+        env:
+          IN_PROFILE: ${{ inputs.profile }}
+          IN_LAB_NET: ${{ inputs.lab_net }}
+          IN_RECIPE: ${{ inputs.recipe }}
+          IN_CYCLES: ${{ inputs.cycles }}
+          IN_AGED: ${{ inputs.aged }}
+          IN_EXTRA: ${{ inputs.extra_cycles }}
+          IN_DWELL: ${{ inputs.dwell }}
+          IN_VERSIONS: ${{ inputs.versions }}
+          IN_LIMA: ${{ inputs.lima }}
+        run: bash scripts/host/inputs.sh
+      - name: Guard and runner facts
+        run: bash scripts/host/guard.sh && bash scripts/host/facts.sh
+      - name: Free disk
+        run: bash scripts/host/free-disk.sh
+      - name: QEMU and KVM
+        run: bash scripts/host/install-qemu.sh
+      - name: Cache cloud image
+        uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7  # v5.0.4
+        with:
+          path: ~/.cache/lima/download
+          key: lima-img-noble-20261017-04e8f246-lima-${{ steps.cfg.outputs.lima_version }}
+      - name: Cache Lima archive
+        uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7  # v5.0.4
+        with:
+          path: ~/.sl1/dl
+          key: lima-${{ steps.cfg.outputs.lima_version }}-${{ steps.cfg.outputs.lima_sha256 }}
+      - name: Install Lima
+        run: bash scripts/host/install-lima.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Start sampler
+        run: bash scripts/host/sampler.sh start
+      - name: VMs up
+        run: bash scripts/vms-up.sh
+      - name: Clusters up
+        run: bash scripts/clusters-up.sh
+      - name: Baseline
+        run: bash scripts/baseline.sh
+      - name: Ready snapshot
+        run: bash scripts/snapshot-ready.sh
+      - name: Warm cycles
+        run: bash scripts/cycles.sh warm "$CYCLES"
+      - name: Power-on cycles
+        run: bash scripts/cycles.sh poweron "$POWERON_CYCLES"
+      - name: Cold cycles
+        run: bash scripts/cycles.sh cold "$COLD_CYCLES"
+      - name: Report
+        if: always()
+        run: bash scripts/report.sh s-l1
+      - name: Stop sampler and collect logs
+        if: always()
+        run: |
+          bash scripts/host/sampler.sh stop || true
+          bash scripts/collect.sh
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: s-l1-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sl1-out
+          retention-days: 14
+          if-no-files-found: warn
