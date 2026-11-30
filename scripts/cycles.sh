@@ -78,6 +78,16 @@ ready_poll() {
 # absent CLUSTER KIND NAME: true only when the API answers NotFound.
 absent() { kc "$1" get "$2" "$3" 2>&1 | grep -q NotFound; }
 
+# wait_api CLUSTER CAP: until the API server answers /readyz.
+wait_api() {
+  local c=$1 cap=${2:-300} t
+  t=$(now)
+  until [ "$(SSH_TIMEOUT=10 kc "$c" get --raw /readyz 2>/dev/null)" = ok ]; do
+    if awk -v s="$(since "$t")" -v c="$cap" 'BEGIN{exit !(s>c)}'; then echo "::warning::API on $c not ready after $cap s"; return 1; fi
+    sleep 2
+  done
+}
+
 # fresh_pod TAG: a new pod scheduled onto lab-w2 and curled from echo-w1. Prints "<ok> <seconds>".
 fresh_pod() {
   local i=$1 t ip got
@@ -186,7 +196,7 @@ after_restore() {
     def rows($s): $s | split("\n") | map(select(length>0) | split(" "));
     (rows($apply) | map({key:.[0], value:{rc:(.[1]|tonumber), s:(.[2]|tonumber), w:(.[3]|tonumber), end:(.[4]|tonumber)}}) | from_entries) as $ap
     | (rows($ssh) | map({key:.[0], value:{ok:(.[1]=="ok"), wait:(.[2]|tonumber), at:(.[3]|tonumber)}}) | from_entries) as $ss
-    | (rows($clock) | map({key:.[0], value:{pre:(.[1]|tonumber), post:(.[3]|tonumber), err:(.[4]|tonumber), stepped:(.[5]=="true")}}) | from_entries) as $ck
+    | (rows($clock) | map({key:.[0], value:{pre:(.[1]|tonumber? // null), post:(.[3]|tonumber? // null), err:(.[4]|tonumber? // null), stepped:(.[5]=="true")}}) | from_entries) as $ck
     | (rows($ready) | map({key:.[0], value:{s:(.[1]|tonumber), flaps:(.[2]|tonumber)}}) | from_entries) as $rd
     | ($ss | with_entries(.value = (if .value.ok then (.value.at - (($ap[.key].end) // $t0)) else -1 end))) as $back
     | {kind:$kind, n:$n, agedS:$aged, bootExpected:$boot, startS:$startS,
@@ -196,7 +206,7 @@ after_restore() {
        sshFromT0S:($ss|map_values(.at - $t0)),
        offsetPreS:($ck|map_values(.pre)), offsetPostS:($ck|map_values(.post)), offsetErrS:($ck|map_values(.err)),
        stepped:($ck|map_values(.stepped)),
-       offsetPreMinS:([$ck[].pre]|min), offsetPostMaxAbsS:([$ck[] | (.post - $aged) | fabs] | max),
+       offsetPreMinS:([$ck[].pre | numbers]|min), offsetPostMaxAbsS:(if ([$ck[].post | numbers] | length) == ($ck | length) then ([$ck[] | (.post - $aged) | fabs] | max) else null end),
        readyByCluster:$rd, readyS:(if ([$rd[].s]|any(. < 0)) or ($rd|length)==0 then -1 else ([$rd[].s]|max) end),
        flaps:([$rd[].flaps]|add // 0), nodeNotReadyEvents:$events, flapped:((([$rd[].flaps]|add // 0) > 0)),
        resetK8s:$resetk8s, identity:$id,
@@ -208,7 +218,7 @@ after_restore() {
        ramUsedMiB:($id|map_values(.usedMiB)), ramAvailMiB:($id|map_values(.availMiB)), qemuRssMiB:($id|map_values(.qemuRssMiB)),
        oomKill:($id|map_values(.oomKill))}
     | .pass = (([.applyRc[]]|all(.==0)) and ([.applyWarnings[]]|all(.==0)) and .resetOk and .bootIdOk and .identityOk
-               and (.offsetPostMaxAbsS <= 1.0) and (.readyS >= 0) and ((.curls|split("/")) as $c | $c[0]==$c[1])
+               and (.offsetPostMaxAbsS != null and .offsetPostMaxAbsS <= 1.0) and (.readyS >= 0) and ((.curls|split("/")) as $c | $c[0]==$c[1])
                and ((.opsCurls|split("/")) as $o | $o[0]==$o[1]) and .freshOk and ((.labMesh|split("/")) as $m | $m[0]==$m[1])
                and .macFlux==0 and .allRunning)' >>"$OUT/cycles.jsonl"
   tail -n 1 "$OUT/cycles.jsonl" | jq -c '{kind, n, applyMaxS, sshBackMaxS, offsetPreMinS, offsetPostMaxAbsS, readyS, workloadS, resetOk, bootIdOk, identityOk, curls, pass}'
@@ -248,6 +258,8 @@ case $kind in
     done
     start_all cold-setup
     for n in "${NODES[@]}"; do wait_ssh "$n" 120 >/dev/null; done
+    open_all
+    for c in "${CLUSTERS[@]}"; do wait_api "$c" 300; done
     for i in $(seq 1 "$count"); do
       label="cold-$i"
       mutate "$label"; close_all; stop_all

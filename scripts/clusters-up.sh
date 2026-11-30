@@ -75,7 +75,8 @@ if [ "$LAB_NET" = eth0-alias ]; then
   [ "${OPS_K8S:-1}" = 1 ] && kc ops annotate node "${NAME[ops]}" --overwrite "flannel.alpha.coreos.com/node-public-ip=${LABIP[ops]}"
 fi
 t=$(now)
-for c in "${CLUSTERS[@]}"; do kc "$c" apply -f - <"$WORK/canal.yaml" >"$OUT/logs/canal-apply-$c.log"; done
+# Server-side apply: Calico's CRDs are too large for the client-side last-applied annotation.
+for c in "${CLUSTERS[@]}"; do kc "$c" apply --server-side --force-conflicts -f - <"$WORK/canal.yaml" >"$OUT/logs/canal-apply-$c.log"; done
 if [ "${OPS_K8S:-1}" = 1 ]; then kc ops taint nodes "${NAME[ops]}" node-role.kubernetes.io/control-plane- || true; fi
 for c in "${CLUSTERS[@]}"; do
   SSH_TIMEOUT=700 kc "$c" wait --for=condition=Ready node --all --timeout=600s

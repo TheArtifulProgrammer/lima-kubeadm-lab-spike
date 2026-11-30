@@ -15,7 +15,10 @@ docker save "${imgs[@]}" -o "$WORK/images.tar"
 rec K8S imagesPullS "$(since "$t")"
 rec K8S imagesTarBytes "$(stat -c %s "$WORK/images.tar")"
 t=$(now)
-import() { SSH_TIMEOUT=900 ssh_node "$1" sudo ctr -n k8s.io images import - <"$WORK/images.tar" >"$OUT/logs/images-import-$1.log" 2>&1; }
+import() {
+  SSH_TIMEOUT=900 ssh_node "$1" "sudo sh -c 'cat >/var/tmp/images.tar && ctr -n k8s.io images import /var/tmp/images.tar; rc=\$?; rm -f /var/tmp/images.tar; exit \$rc'" \
+    <"$WORK/images.tar" >"$OUT/logs/images-import-$1.log" 2>&1
+}
 targets=(cp w1 w2)
 [ "${OPS_K8S:-1}" = 1 ] && targets+=(ops)
 rc=0; pids=()
