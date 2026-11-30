@@ -119,7 +119,9 @@ EOF
 # LABEL also tags the cycle's dirty objects and its fresh pod; PREV_FRESH is the previous fresh pod.
 after_restore() {
   local kind=$1 i=$2 t0=$3 boot=$4 aged=$5 label=$6 n c pids=()
-  # 4. SSH back
+  # 4. SSH back. The reference is each VM's apply end, or its start end in a cold cycle (the VM
+  # is stopped while a cold snapshot is applied, and limactl start returns only once SSH answers).
+  awk -v l="$label" '$2==l' "$OUT/start.txt" >"$WORK/starts-$label.txt" 2>/dev/null || : >"$WORK/starts-$label.txt"
   : >"$WORK/ssh-$label.txt"
   for n in "${NODES[@]}"; do
     ( if s=$(wait_ssh "$n" 60); then st=ok; else st=fail; fi
@@ -189,7 +191,7 @@ after_restore() {
   # 11. one line per cycle
   jq -cn --arg kind "$kind" --argjson n "$i" --argjson aged "$aged" --arg boot "$boot" \
     --rawfile apply "$WORK/apply-$label.txt" --rawfile ssh "$WORK/ssh-$label.txt" --rawfile clock "$WORK/clock-$label.txt" \
-    --rawfile ready "$WORK/ready-$label.txt" --argjson t0 "$t0" --argjson id "$idj" --argjson resetk8s "$resetk8s" \
+    --rawfile ready "$WORK/ready-$label.txt" --rawfile starts "$WORK/starts-$label.txt" --argjson t0 "$t0" --argjson id "$idj" --argjson resetk8s "$resetk8s" \
     --arg curls "$curls" --arg opsc "$opsc" --arg fresh "$fr" --argjson workloadS "$workload_s" --arg mesh "$mesh" \
     --argjson flux "$flux" --argjson events "$events" --argjson running "$running" --argjson aborts "$aborts" \
     --argjson disks "$disks" --argjson opsk8s "${OPS_K8S:-1}" --argjson startS "$(cat "$WORK/start-$label.json" 2>/dev/null || echo '{}')" '
@@ -198,7 +200,10 @@ after_restore() {
     | (rows($ssh) | map({key:.[0], value:{ok:(.[1]=="ok"), wait:(.[2]|tonumber), at:(.[3]|tonumber)}}) | from_entries) as $ss
     | (rows($clock) | map({key:.[0], value:{pre:(.[1]|tonumber? // null), post:(.[3]|tonumber? // null), err:(.[4]|tonumber? // null), stepped:(.[5]=="true")}}) | from_entries) as $ck
     | (rows($ready) | map({key:.[0], value:{s:(.[1]|tonumber), flaps:(.[2]|tonumber)}}) | from_entries) as $rd
-    | ($ss | with_entries(.value = (if .value.ok then (.value.at - (($ap[.key].end) // $t0)) else -1 end))) as $back
+    | (rows($starts) | map({key:.[0], value:(.[4]|tonumber? // null)}) | from_entries) as $se
+    | ($ss | with_entries(.value = (if .value.ok
+        then (.value.at - (if $kind == "cold" then ($se[.key] // $ap[.key].end // $t0) else ($ap[.key].end // $t0) end))
+        else -1 end))) as $back
     | {kind:$kind, n:$n, agedS:$aged, bootExpected:$boot, startS:$startS,
        applyRc:($ap|map_values(.rc)), applyS:($ap|map_values(.s)), applyWarnings:($ap|map_values(.w)),
        applyMaxS:([$ap[].s]|max), sshOk:($ss|map_values(.ok)), sshBackS:$back,

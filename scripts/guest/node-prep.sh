@@ -10,6 +10,10 @@ APT=(apt-get -o DPkg::Lock::Timeout=300 -qy)
 # Timers that would fire after every clock step, and anything that upgrades packages mid-run.
 systemctl disable --now apt-daily.timer apt-daily-upgrade.timer motd-news.timer man-db.timer 2>/dev/null || true
 systemctl mask --now unattended-upgrades.service 2>/dev/null || true
+# The harness owns the guest clock (plain mode has no host sync; every restore is followed by a step).
+# Guest NTP reaches the internet through user-v2 NAT (the probe saw NTPSynchronized=yes), and
+# timesyncd resyncs on every clock change, so it would undo the aged (+1 d / +7 d) steps.
+timedatectl set-ntp false 2>/dev/null || systemctl disable --now systemd-timesyncd.service
 
 swapoff -a
 sed -i '/\sswap\s/ s/^#*/#/' /etc/fstab

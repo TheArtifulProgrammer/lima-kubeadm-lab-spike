@@ -139,12 +139,12 @@ create_inst() {
     "$ROOT/lima/node.yaml"
 }
 
-# start_inst INST LABEL: start and append "<inst> <label> <seconds> <rc>" to start.txt.
+# start_inst INST LABEL: start and append "<inst> <label> <seconds> <rc> <end epoch>" to start.txt.
 start_inst() {
   local n=$1 label=${2:-start} t rc=0
   t=$(now)
   LIMA_TIMEOUT=${LIMA_TIMEOUT:-720} lima start --timeout 10m "$n" >"$OUT/logs/start-$n-$label.log" 2>&1 || rc=$?
-  echo "$n $label $(since "$t") $rc" >>"$OUT/start.txt"
+  echo "$n $label $(since "$t") $rc $EPOCHREALTIME" >>"$OUT/start.txt"
   if [ "$rc" != 0 ]; then
     echo "::error::lima start $n ($label) failed rc=$rc"
     tail -n 40 "$OUT/logs/start-$n-$label.log" || true
