@@ -35,8 +35,13 @@ fi
 
 # ------------------------------------------------------------------------------------- s-l1 --
 touch "$OUT/cycles.jsonl"
+# Host memory and swap over the whole job, from the background sampler (host-sampler.csv).
+awk -F, 'NR==2{si0=$4; so0=$5}
+  NR>1 && $2!=""{n++; if(ma==""||$2+0<ma)ma=$2+0; if(sf==""||$3+0<sf)sf=$3+0; si=$4; so=$5}
+  END{if(n) printf "{\"samples\":%d,\"memAvailMinMiB\":%d,\"swapFreeMinMiB\":%d,\"swapInPages\":%d,\"swapOutPages\":%d}\n", n, ma/1024, sf/1024, si-si0, so-so0; else print "{}"}' \
+  "$OUT/host-sampler.csv" >"$WORK/host.json" 2>/dev/null || echo '{}' >"$WORK/host.json"
 jq -n --slurpfile f "$WORK/facts-merged.json" --slurpfile r "$OUT/runner.json" --slurpfile k "$OUT/kvm.json" \
-  --slurpfile d "$OUT/disk.json" --slurpfile c "$OUT/cycles.jsonl" \
+  --slurpfile d "$OUT/disk.json" --slurpfile c "$OUT/cycles.jsonl" --slurpfile h "$WORK/host.json" \
   --arg run "${GITHUB_RUN_ID:-0}" --arg attempt "${GITHUB_RUN_ATTEMPT:-1}" --arg sha "${GITHUB_SHA:-}" \
   --arg label "${RUNNER_LABEL:-ubuntu-24.04}" --argjson cfg "$(cat "$OUT/config.json" 2>/dev/null || echo '{}')" \
   -f "$ROOT/jq/verdict.jq" >"$OUT/results.json"
@@ -52,6 +57,8 @@ jq -n --slurpfile f "$WORK/facts-merged.json" --slurpfile r "$OUT/runner.json" -
     "",
     "| VM | configured MiB | guest total MiB | used after Ready MiB | available min MiB | QEMU RSS max MiB |", "|---|---|---|---|---|---|",
     (.ram.perVm | to_entries[] | "| \(.key) | \(.value.configuredMiB) | \(.value.guestTotalMiB) | \(.value.usedAfterReadyMiB) | \(.value.availableMinMiB) | \(.value.qemuRssMaxMiB) |"),
+    "",
+    "Host: MemAvailable min \(.ram.host.memAvailMinMiB // "n/a") MiB, used max \(.ram.host.usedMaxMiB // "n/a") MiB, swap-in \(.ram.host.swapInPages // "n/a") pages, swap-out \(.ram.host.swapOutPages // "n/a") pages over \(.ram.host.samples // 0) samples",
     "",
     "Artifact: s-l1-\(.run.id)-\(.run.attempt)"' "$OUT/results.json"
 } | summary

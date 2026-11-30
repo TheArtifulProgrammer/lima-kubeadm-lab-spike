@@ -41,9 +41,9 @@ fi
 ps -eo user,pid,rss,args | grep -E '[l]imactl|[q]emu-system' >"$OUT/logs/processes.txt"
 df -h >"$OUT/logs/df-end.txt"
 free -m >"$OUT/logs/free-end.txt"
-# Redact anything that could carry a bootstrap token or CA hash.
+# Redact anything that could carry a bootstrap token, CA hash or service-account JWT.
 find "$OUT" -type f \( -name '*.log' -o -name '*.txt' -o -name '*.json' -o -name '*.jsonl' -o -name '*.yaml' \) -print0 \
-  | while IFS= read -r -d '' f; do sed -i -E 's/(--token|--discovery-token-ca-cert-hash|--certificate-key)([ =])[^ "]+/\1\2<redacted>/g; s/[a-z0-9]{6}\.[a-z0-9]{16}/<redacted-token>/g' "$f"; done
+  | while IFS= read -r -d '' f; do sed -i -E 's/(--token|--discovery-token-ca-cert-hash|--certificate-key)([ =])[^ "]+/\1\2<redacted>/g; s/[a-z0-9]{6}\.[a-z0-9]{16}/<redacted-token>/g; s/eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/<redacted-jwt>/g' "$f"; done
 # Belt and braces: nothing that looks like a private key or kubeconfig may leave the runner.
 if grep -rlE 'BEGIN [A-Z ]*PRIVATE KEY|client-key-data' "$OUT" >/dev/null 2>&1; then
   grep -rlE 'BEGIN [A-Z ]*PRIVATE KEY|client-key-data' "$OUT" | xargs rm -f

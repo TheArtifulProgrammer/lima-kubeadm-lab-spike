@@ -146,6 +146,20 @@ wait_api() {
   done
 }
 
+# ks_restarts: kube-system container restarts per cluster as one JSON object,
+# {cp: {total, restarted: {"pod/container": {n, reason, finishedAt}}}, ops: ...}; null for a cluster
+# that does not answer. The API state is restored with every snapshot, so a total above the
+# snapshot's means containers restarted during this cycle.
+ks_restarts() {
+  local c j out='{}'
+  for c in "${CLUSTERS[@]}"; do
+    j=$(SSH_TIMEOUT=30 kc "$c" -n kube-system get pods -o json 2>/dev/null | jq -c -f "$ROOT/jq/ks-restarts.jq" 2>/dev/null || true)
+    [ -n "$j" ] || j=null
+    out=$(jq -c --arg c "$c" --argjson j "$j" '. + {($c): $j}' <<<"$out")
+  done
+  echo "$out"
+}
+
 # fresh_pod TAG: a new pod scheduled onto lab-w2 and curled from echo-w1. Prints "<ok> <seconds>".
 fresh_pod() {
   local i=$1 t ip got
@@ -167,9 +181,17 @@ spec:
 EOF
   local ready=false
   if SSH_TIMEOUT=80 kc cp wait --for=condition=Ready "pod/fresh-$i" --timeout=60s >/dev/null 2>&1; then ready=true; fi
-  # A slow or failed fresh pod: keep its events (sandbox, CNI, image, probe) for the artifact.
+  # A slow or failed fresh pod: keep its events (sandbox, CNI, image, probe), the node's kubelet and
+  # containerd journal and the node's canal pod log for the artifact.
   if [ "$ready" != true ] || awk -v s="$(since "$t")" 'BEGIN{exit !(s>10)}'; then
-    SSH_TIMEOUT=30 kc cp describe pod "fresh-$i" >"$OUT/cycles/$i-fresh-describe.txt" 2>&1 || true
+    {
+      echo "== describe pod fresh-$i"; SSH_TIMEOUT=30 kc cp describe pod "fresh-$i"
+      echo "== ${NAME[w2]} kubelet and containerd journal, last 5 min of guest time"
+      SSH_TIMEOUT=30 ssh_node w2 "sudo journalctl -u kubelet -u containerd --since '5 min ago' --no-pager | tail -n 300"
+      echo "== canal pod on ${NAME[w2]}, last 5 min"
+      SSH_TIMEOUT=30 kc cp -n kube-system logs --all-containers --prefix --since=5m --tail=150 \
+        "$(SSH_TIMEOUT=20 kc cp -n kube-system get pods -l k8s-app=canal --field-selector "spec.nodeName=${NAME[w2]}" -o name | head -n 1)"
+    } >"$OUT/cycles/$i-fresh-describe.txt" 2>&1 || true
   fi
   if [ "$ready" = true ]; then
     ip=$(kc cp get pod "fresh-$i" -o jsonpath='{.status.podIP}')
@@ -259,13 +281,15 @@ after_restore() {
   running=$(jq '[.[]|.status=="Running"]|all' <<<"$lj")
   aborts=$(cat "$LIMA_HOME"/*/ha.stderr.log 2>/dev/null | grep -ciE 'assertion|abort' || true)
   disks=$(for n in "${NODES[@]}"; do d=$(disk_bytes "$n" 2>/dev/null || true); jq -cn --arg n "$n" --argjson b "${d:-0}" '{($n):$b}'; done | jq -cs add)
+  local ksr
+  ksr=$(ks_restarts)
   # 11. one line per cycle
   jq -cn --arg kind "$kind" --argjson n "$i" --argjson aged "$aged" --arg boot "$boot" \
     --rawfile apply "$WORK/apply-$label.txt" --rawfile ssh "$WORK/ssh-$label.txt" --rawfile clock "$WORK/clock-$label.txt" \
     --rawfile ready "$WORK/ready-$label.txt" --rawfile late "$WORK/late-$label.txt" --rawfile starts "$WORK/starts-$label.txt" --argjson t0 "$t0" --argjson id "$idj" --argjson resetk8s "$resetk8s" --argjson resetd "$resetd" \
     --arg curls "$curls" --arg opsc "$opsc" --arg fresh "$fr" --argjson workloadS "$workload_s" --arg mesh "$mesh" \
     --argjson flux "$flux" --argjson events "$events" --argjson running "$running" --argjson aborts "$aborts" \
-    --argjson disks "$disks" --argjson opsk8s "${OPS_K8S:-1}" --argjson nclusters "${#CLUSTERS[@]}" --argjson nnodes "${#NODES[@]}" --argjson startS "$(cat "$WORK/start-$label.json" 2>/dev/null || echo '{}')" '
+    --argjson disks "$disks" --argjson ksr "$ksr" --argjson opsk8s "${OPS_K8S:-1}" --argjson nclusters "${#CLUSTERS[@]}" --argjson nnodes "${#NODES[@]}" --argjson startS "$(cat "$WORK/start-$label.json" 2>/dev/null || echo '{}')" '
     def rows($s): $s | split("\n") | map(select(length>0) | split(" "));
     (rows($apply) | map({key:.[0], value:{rc:(.[1]|tonumber), s:(.[2]|tonumber), w:(.[3]|tonumber), end:(.[4]|tonumber)}}) | from_entries) as $ap
     | (rows($ssh) | map({key:.[0], value:{ok:(.[1]=="ok"), wait:(.[2]|tonumber), at:(.[3]|tonumber)}}) | from_entries) as $ss
@@ -292,6 +316,7 @@ after_restore() {
        identityOk:([$id[] | .hostname and .machineId and .hostKeys and .keyscan and .lab0 and .eth0] | all),
        curls:$curls, opsCurls:$opsc, freshOk:($fresh|split(" ")[0]=="true"), freshS:($fresh|split(" ")[1]|tonumber),
        workloadS:$workloadS, labMesh:$mesh, macFlux:$flux, allRunning:$running, abortLines:$aborts, diskBytes:$disks,
+       kubeSystemRestarts:$ksr,
        ramUsedMiB:($id|map_values(.usedMiB)), ramAvailMiB:($id|map_values(.availMiB)), qemuRssMiB:($id|map_values(.qemuRssMiB)),
        oomKill:($id|map_values(.oomKill))}
     | .pass = ((.applyRc|length) == $nnodes and ([.applyRc[]]|all(.==0)) and ([.applyWarnings[]]|all(.==0)) and .resetOk and .bootIdOk and .identityOk

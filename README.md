@@ -103,8 +103,11 @@ Each job writes a summary on the run page and uploads an artifact (14 days):
   `answers` objects, per-step status), `facts.jsonl` (every recorded check as
   `{s: step, k: key, v: value}`), `runner.json`, `kvm.json`, `disk.json` and `logs/`.
 - **s-l1** → `s-l1-<run id>-<attempt>`: `results.json` (config, bring-up timings,
-  baseline, one entry per cycle, RAM, criteria C1-C6, verdict), `cycles.jsonl`,
-  `host-sampler.csv`, `qemu-sampler.csv` and `logs/`.
+  baseline, one entry per cycle, RAM per VM and for the host, criteria C1-C6, verdict),
+  `cycles.jsonl`, `cycles/` (per-cycle readiness polls, VXLAN facts, diagnostics for slow
+  fresh pods or missed readiness), `host-sampler.csv`, `qemu-sampler.csv`,
+  `lima-attestation.json` and `logs/`. Each cycle also records kube-system container
+  restarts, so restarts caused by a restore or a clock step are visible.
 
 `gh run download <run id> -D <folder>` fetches them; `jq .answers probe.json` or
 `jq '.criteria, .verdict' results.json` is usually all you need. The full run exits

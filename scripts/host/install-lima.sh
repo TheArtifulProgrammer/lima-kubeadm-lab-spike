@@ -19,8 +19,18 @@ if [ "$V" = 2.3.0 ]; then
 fi
 (cd "$D" && sha256sum -c --ignore-missing SHA256SUMS)
 if command -v gh >/dev/null && [ -n "${GH_TOKEN:-}" ]; then
-  timeout 180 gh attestation verify --owner lima-vm "$D/$f" >"$OUT/lima-attestation.txt" 2>&1 \
-    || echo "::warning::attestation check failed (the sha256 pin still holds); see lima-attestation.txt"
+  # Without a TTY gh prints nothing on success, so ask for JSON (one entry per verified
+  # attestation) and record the exit code: rc 0 with at least one entry means verified.
+  rc=0
+  timeout 180 gh attestation verify --owner lima-vm --format json "$D/$f" \
+    >"$OUT/lima-attestation.json" 2>"$OUT/lima-attestation.txt" || rc=$?
+  echo "rc=$rc" >>"$OUT/lima-attestation.txt"
+  n=$(jq 'if type == "array" then length else 0 end' "$OUT/lima-attestation.json" 2>/dev/null || true)
+  rec LIMA attestation "{\"rc\":$rc,\"verified\":${n:-0}}"
+  echo "attestation: rc=$rc, verified attestations: ${n:-0}"
+  if [ "$rc" != 0 ] || [ "${n:-0}" -lt 1 ]; then
+    echo "::warning::attestation check failed (the sha256 pin still holds); see lima-attestation.txt"
+  fi
 fi
 tar -C "$P" -xzf "$D/$f"
 # lib.sh puts $HOME/.sl1/runtime/lima/$LIMA_VERSION/bin first on PATH for later steps.

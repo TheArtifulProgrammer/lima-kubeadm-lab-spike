@@ -31,6 +31,20 @@ r=$(jq -rs --argjson ts "$((ts + 60))" -f "$ROOT/jq/nodes-why.jq" "$T/nodes-t.js
 r=$(printf '' | jq -rs --argjson ts 1 -f "$ROOT/jq/nodes-why.jq")
 [ "$r" = no-nodes ] && ok "nodes-why empty" || bad "nodes-why empty ($r)"
 
+# ks-restarts.jq: sums restart counts and lists only restarted containers; a pod with no statuses is fine.
+cat >"$T/pods.json" <<'EOF'
+{"items":[{"metadata":{"name":"kcm-n1"},"status":{"containerStatuses":[{"name":"kcm","restartCount":2,
+  "lastState":{"terminated":{"reason":"Error","finishedAt":"2026-11-30T12:00:00Z"}}}]}},
+ {"metadata":{"name":"canal-x"},"status":{"containerStatuses":[{"name":"calico-node","restartCount":0,"lastState":{}},
+  {"name":"kube-flannel","restartCount":1,"lastState":{}}]}},
+ {"metadata":{"name":"pending"},"status":{}}]}
+EOF
+r=$(jq -c -f "$ROOT/jq/ks-restarts.jq" "$T/pods.json")
+[ "$r" = '{"total":3,"restarted":{"kcm-n1/kcm":{"n":2,"reason":"Error","finishedAt":"2026-11-30T12:00:00Z"},"canal-x/kube-flannel":{"n":1,"reason":null,"finishedAt":null}}}' ] \
+  && ok "ks-restarts" || bad "ks-restarts ($r)"
+r=$(echo '{"items":[]}' | jq -c -f "$ROOT/jq/ks-restarts.jq")
+[ "$r" = '{"total":0,"restarted":{}}' ] && ok "ks-restarts empty" || bad "ks-restarts empty ($r)"
+
 # probe-answers.jq: empty inputs and a small fact set both render.
 echo '{}' >"$T/empty.json"
 cat >"$T/facts.json" <<'EOF'
@@ -58,6 +72,17 @@ if [ -f "$ROOT/jq/verdict.jq" ]; then
     [ "$(jq -r .verdict "$T/verdict.json")" = RED ] && ok "verdict empty -> RED" || bad "verdict empty ($(jq -r .verdict "$T/verdict.json"))"
   else
     bad "verdict.jq"
+  fi
+  # With the optional host summary: host used max is derived and swap-in becomes a C6 warning.
+  echo '{"samples":3,"memAvailMinMiB":7000,"swapFreeMinMiB":3000,"swapInPages":5,"swapOutPages":9}' >"$T/host.json"
+  echo '{"memMiB":16000}' >"$T/runner.json"
+  if jq -n --slurpfile f "$T/empty.json" --slurpfile r "$T/runner.json" --slurpfile k "$T/empty.json" --slurpfile d "$T/empty.json" \
+      --slurpfile c "$T/cycles.jsonl" --slurpfile h "$T/host.json" --arg run 1 --arg attempt 1 --arg sha x --arg label ubuntu-24.04 \
+      --argjson cfg '{}' -f "$ROOT/jq/verdict.jq" >"$T/verdict-h.json"; then
+    r=$(jq -c '[.ram.host.usedMaxMiB, (.criteria.C6.warnings | any(. == "host swap-in 5 pages"))]' "$T/verdict-h.json")
+    [ "$r" = '[9000,true]' ] && ok "verdict host summary" || bad "verdict host summary ($r)"
+  else
+    bad "verdict.jq with host summary"
   fi
 fi
 exit "$fail"

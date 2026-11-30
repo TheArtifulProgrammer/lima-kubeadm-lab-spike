@@ -1,5 +1,6 @@
 # Input: null (-n). Args via --slurpfile: $f merged facts, $r runner.json, $k kvm.json, $d disk.json,
-# $c cycles.jsonl; via --arg: run, attempt, sha, label; via --argjson: cfg (config.json).
+# $c cycles.jsonl, optional h (host sampler summary, read through $ARGS.named); via --arg: run,
+# attempt, sha, label; via --argjson: cfg (config.json).
 # Output: results.json with criteria C1-C6 and the verdict.
 def frac($s): ($s // "0/0") | split("/") | map(tonumber? // 0);
 def full($s): frac($s) as $x | ($x[1] > 0 and $x[0] == $x[1]);
@@ -67,13 +68,18 @@ def onlab($iface): (.vxlan_link // .vxlan_link_ifindex // "") as $l | $l == $ifa
           availableMinMiB: ([$C[] | .ramAvailMiB[$n] | num] | min),
           qemuRssMaxMiB: ([$C[] | .qemuRssMiB[$n] | num] + [$pre.qemuRssMiB | num] | max),
           oomKills: ([$C[] | .oomKill[$n] | num] | max) } )}) | from_entries ) as $perVm
+| ($ARGS.named.h[0]? // {}) as $H0
+| ($H0 + (if ($H0.memAvailMinMiB | type) == "number" and ($R.memMiB | type) == "number"
+           then {usedMaxMiB: ($R.memMiB - $H0.memAvailMinMiB)} else {} end)) as $H
 | ( ($perVm | length) > 0 and all($perVm[]; .guestTotalMiB != null and .usedAfterReadyMiB != null) ) as $c6ok
 | ([$perVm | to_entries[] | select((.value.oomKills // 0) > 0) | "OOM on \(.key)"]
    + [$perVm | to_entries[] | select(.value.availableMinMiB != null and .value.guestTotalMiB != null
-       and .value.availableMinMiB < 0.15 * .value.guestTotalMiB) | "MemAvailable < 15% on \(.key)"]) as $warn
+       and .value.availableMinMiB < 0.15 * .value.guestTotalMiB) | "MemAvailable < 15% on \(.key)"]
+   + (if ($H.swapInPages // 0) > 0 then ["host swap-in \($H.swapInPages) pages"] else [] end)) as $warn
 | { result: (if $c6ok then (if ($warn | length) == 0 then "recorded" else "recorded (warnings)" end) else "missing" end),
     warnings: $warn,
-    evidence: ([$perVm | to_entries[] | "\(.key) cfg \(.value.configuredMiB) used \(.value.usedAfterReadyMiB) avail-min \(.value.availableMinMiB) rss-max \(.value.qemuRssMaxMiB)"] | join("; ")) } as $C6
+    evidence: ([$perVm | to_entries[] | "\(.key) cfg \(.value.configuredMiB) used \(.value.usedAfterReadyMiB) avail-min \(.value.availableMinMiB) rss-max \(.value.qemuRssMaxMiB)"]
+               + ["host avail-min \($H.memAvailMinMiB // "n/a") swap-in \($H.swapInPages // "n/a") pages"] | join("; ")) } as $C6
 
 | ([$C1.result, $C2.result, $C3.result, $C4.result] | all(startswith("pass"))) as $c14
 | (any($warn[]; startswith("OOM"))) as $oom
@@ -92,7 +98,7 @@ def onlab($iface): (.vxlan_link // .vxlan_link_ifindex // "") as $l | $l == $ifa
               snapshots: $S},
     baseline: $B,
     cycles: $C,
-    ram: {perVm: $perVm},
+    ram: {perVm: $perVm, host: $H},
     criteria: {C1: $C1, C2: $C2, C3: $C3, C4: $C4, C5: $C5, C6: $C6},
     verdict: (if $c14 and $C1.result == "pass" and $C5.result == "pass" and ($C6.result | startswith("recorded")) and ($oom | not) then "GREEN"
               elif $c14 and ($C5.result == "pass" or $C5.result == "amber" or $C5.result == "informational") then "AMBER"
