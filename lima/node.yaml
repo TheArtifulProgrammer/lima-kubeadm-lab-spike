@@ -1,0 +1,83 @@
+# One template for every node. Per-node values (cpus, memory, disk, SSH port,
+# network, lab IP/MAC, node name) are passed with `limactl create --set`.
+minimumLimaVersion: 2.3.0
+vmType: qemu
+arch: x86_64
+# plain: no mounts, no containerd, no guest agent, no host clock sync.
+plain: true
+cpus: 1
+memory: 768MiB
+disk: 8GiB
+images:
+- location: https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-amd64.img
+  arch: x86_64
+  digest: sha256:04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94
+mounts: []
+ssh:
+  # Fixed per node via --set; 0 would mean a random port on every start.
+  localPort: 0
+  loadDotSSHPubKeys: false
+  forwardAgent: false
+user:
+  name: sl1
+networks:
+- lima: sl1
+  # Canary: Lima 2.3.0 is expected to ignore macAddress on the first user-v2 NIC.
+  macAddress: "52:54:00:6b:67:99"
+param:
+  NODE_NAME: lab-x
+  LAB_IP: ""
+  LAB_MAC: ""
+  LAB_HOSTS: ""
+provision:
+# Runs at every boot, so it must stay idempotent.
+- mode: system
+  script: |
+    #!/bin/bash
+    set -eu -o pipefail
+    NODE_NAME='{{.Param.NODE_NAME}}'
+    LAB_IP='{{.Param.LAB_IP}}'
+    LAB_MAC='{{.Param.LAB_MAC}}'
+    LAB_HOSTS='{{.Param.LAB_HOSTS}}'
+    install -d -m 0755 /var/lib/sl1
+    # Identity: Lima sets hostname lima-<instance> and a new instance-id on each boot; keep ours.
+    printf 'preserve_hostname: true\nmanage_etc_hosts: false\n' >/etc/cloud/cloud.cfg.d/99-sl1.cfg
+    [ "$(hostnamectl hostname)" = "$NODE_NAME" ] || hostnamectl set-hostname "$NODE_NAME"
+    sed -i '/^# sl1-begin$/,/^# sl1-end$/d' /etc/hosts
+    if [ -n "$LAB_HOSTS" ]; then
+      { echo '# sl1-begin'; tr ',' '\n' <<<"$LAB_HOSTS"; echo '# sl1-end'; } >>/etc/hosts
+    fi
+    [ -n "$LAB_IP" ] || exit 0
+    # Lab NIC: macvlan lab0 on eth0 with a fixed MAC and a static IPv4; networkd leaves it alone.
+    printf 'LAB_IP=%s\nLAB_MAC=%s\n' "$LAB_IP" "$LAB_MAC" >/etc/default/sl1-lab0
+    printf '[Match]\nName=lab0\n\n[Link]\nUnmanaged=yes\n' >/etc/systemd/network/10-sl1-lab0.network
+    install -m 0755 /dev/stdin /usr/local/sbin/sl1-lab0 <<'EOF'
+    #!/bin/sh
+    set -eu
+    . /etc/default/sl1-lab0
+    ip link show lab0 >/dev/null 2>&1 || ip link add link eth0 name lab0 address "$LAB_MAC" type macvlan mode bridge
+    for i in eth0 lab0; do sysctl -qw "net.ipv4.conf.$i.arp_ignore=1" "net.ipv4.conf.$i.arp_announce=2"; done
+    sysctl -qw net.ipv6.conf.lab0.disable_ipv6=1
+    ip addr replace "$LAB_IP/24" dev lab0
+    ip link set lab0 up
+    if command -v arping >/dev/null 2>&1; then arping -q -U -c 2 -I lab0 "$LAB_IP" || true; fi
+    EOF
+    install -m 0644 /dev/stdin /etc/systemd/system/sl1-lab0.service <<'EOF'
+    [Unit]
+    Description=lab network: macvlan lab0 (fixed MAC, static IPv4) on eth0
+    Requires=sys-subsystem-net-devices-eth0.device
+    After=sys-subsystem-net-devices-eth0.device systemd-networkd.service
+    Before=containerd.service kubelet.service
+    [Service]
+    Type=oneshot
+    RemainAfterExit=yes
+    ExecStart=/usr/local/sbin/sl1-lab0
+    [Install]
+    WantedBy=multi-user.target
+    EOF
+    networkctl reload || true
+    systemctl daemon-reload
+    systemctl enable sl1-lab0.service
+    # Run it directly instead of `enable --now`: this script runs inside cloud-final, and a
+    # blocking start job from there could wait on units ordered after cloud-init.
+    /usr/local/sbin/sl1-lab0

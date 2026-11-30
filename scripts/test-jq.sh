@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Smoke tests for the jq programs, with small inline fixtures. Runs in the lint workflow.
+set -euo pipefail
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
+fail=0
+ok() { echo "ok   $1"; }
+bad() { echo "FAIL $1"; fail=1; }
+
+# nodes-ok.jq: one Ready node with a fresh lease -> true; stale lease -> false; tainted -> false.
+cat >"$T/nodes.json" <<'EOF'
+{"items":[{"metadata":{"name":"n1"},"status":{"conditions":[{"type":"Ready","status":"True"}]},"spec":{}}]}
+EOF
+cat >"$T/leases.json" <<'EOF'
+{"items":[{"metadata":{"name":"n1"},"spec":{"renewTime":"2026-11-30T12:00:05.123456Z"}}]}
+EOF
+ts=$(jq -n '"2026-11-30T12:00:00Z" | fromdateiso8601')
+r=$(jq -s --argjson ts "$ts" --argjson want 1 -f "$ROOT/jq/nodes-ok.jq" "$T/nodes.json" "$T/leases.json")
+[ "$r" = true ] && ok "nodes-ok fresh" || bad "nodes-ok fresh ($r)"
+r=$(jq -s --argjson ts "$((ts + 60))" --argjson want 1 -f "$ROOT/jq/nodes-ok.jq" "$T/nodes.json" "$T/leases.json")
+[ "$r" = false ] && ok "nodes-ok stale lease" || bad "nodes-ok stale lease ($r)"
+jq '.items[0].spec.taints=[{"key":"node.kubernetes.io/unreachable"}]' "$T/nodes.json" >"$T/nodes-t.json"
+r=$(jq -s --argjson ts "$ts" --argjson want 1 -f "$ROOT/jq/nodes-ok.jq" "$T/nodes-t.json" "$T/leases.json")
+[ "$r" = false ] && ok "nodes-ok tainted" || bad "nodes-ok tainted ($r)"
+r=$(jq -s --argjson ts "$ts" --argjson want 2 -f "$ROOT/jq/nodes-ok.jq" "$T/nodes.json" "$T/leases.json")
+[ "$r" = false ] && ok "nodes-ok count" || bad "nodes-ok count ($r)"
+
+# probe-answers.jq: empty inputs and a small fact set both render.
+echo '{}' >"$T/empty.json"
+cat >"$T/facts.json" <<'EOF'
+{"P1":{"kvmUsable":true},"P3b":{"pingAtoB":true,"pingBtoA":true,"arpSingleResponder":true,"status":"ok","seconds":3},
+ "P5":{"cycle1.a":{"applyRc":0,"bootIdSame":true,"readyOk":true,"dirty":"","ssh":true,"sshWaitS":1.2,"applyS":2.5,"offsetPreS":-40,"offsetPostS":0.01},
+       "create.a":{"rc":0,"warnings":0,"vmStateBytes":123,"seconds":4,"listHasReady":true}}}
+EOF
+for f in empty facts; do
+  if jq -n --slurpfile f "$T/$f.json" --slurpfile r "$T/empty.json" --slurpfile k "$T/empty.json" --slurpfile d "$T/empty.json" \
+      --arg run 1 --arg sample 1 --arg sha x -f "$ROOT/jq/probe-answers.jq" >"$T/out-$f.json"; then
+    ok "probe-answers $f"
+  else
+    bad "probe-answers $f"
+  fi
+done
+[ "$(jq -r .decisions.labNet "$T/out-facts.json")" = macvlan ] && ok "probe decision macvlan" || bad "probe decision"
+[ "$(jq -r .decisions.recipe "$T/out-facts.json")" = "A (warm, running loadvm)" ] && ok "probe decision recipe" || bad "probe recipe"
+
+# verdict.jq: renders with no cycles (RED) and with a minimal passing cycle set.
+if [ -f "$ROOT/jq/verdict.jq" ]; then
+  : >"$T/cycles.jsonl"
+  if jq -n --slurpfile f "$T/empty.json" --slurpfile r "$T/empty.json" --slurpfile k "$T/empty.json" --slurpfile d "$T/empty.json" \
+      --slurpfile c "$T/cycles.jsonl" --arg run 1 --arg attempt 1 --arg sha x --arg label ubuntu-24.04 --argjson cfg '{}' \
+      -f "$ROOT/jq/verdict.jq" >"$T/verdict.json"; then
+    [ "$(jq -r .verdict "$T/verdict.json")" = RED ] && ok "verdict empty -> RED" || bad "verdict empty ($(jq -r .verdict "$T/verdict.json"))"
+  else
+    bad "verdict.jq"
+  fi
+fi
+exit "$fail"

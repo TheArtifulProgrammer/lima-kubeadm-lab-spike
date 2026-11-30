@@ -1,0 +1,47 @@
+name: lint
+# Static checks only; starts no VMs.
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      ACTIONLINT_VERSION: 1.7.12
+      ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tools
+        run: |
+          missing=""
+          command -v shellcheck >/dev/null || missing="$missing shellcheck"
+          command -v yamllint >/dev/null || missing="$missing yamllint"
+          if [ -n "$missing" ]; then
+            sudo apt-get update -qq
+            # shellcheck disable=SC2086
+            sudo apt-get install -qqy --no-install-recommends $missing
+          fi
+          shellcheck --version | head -2
+          yamllint --version
+          jq --version
+          f=actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz
+          curl -fsSLo "$RUNNER_TEMP/$f" "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/$f"
+          echo "$ACTIONLINT_SHA256  $RUNNER_TEMP/$f" | sha256sum -c -
+          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/$f" actionlint
+      - name: bash -n
+        run: git ls-files -z '*.sh' | xargs -0 -n1 bash -n
+      - name: shellcheck
+        run: git ls-files -z '*.sh' | xargs -0 shellcheck -x -S warning
+      - name: yamllint
+        run: yamllint -s .
+      - name: actionlint
+        run: '"$RUNNER_TEMP/actionlint" -color'
+      - name: jq programs
+        run: bash scripts/test-jq.sh

@@ -1,0 +1,5 @@
+external-sources=true
+source-path=SCRIPTDIR
+source-path=SCRIPTDIR/..
+# ssh "... $var ..." expands on the client on purpose throughout the harness.
+disable=SC2029
