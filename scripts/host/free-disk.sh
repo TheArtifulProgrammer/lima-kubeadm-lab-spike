@@ -6,9 +6,12 @@ MIN_FREE_GB=${MIN_FREE_GB:-30}
 
 before=$(df -BG --output=avail / | tail -1 | tr -dc 0-9)
 t=$(now)
-# Toolchains the lab never uses. This only touches the throwaway runner VM.
-sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
-  /opt/hostedtoolcache/CodeQL /usr/share/swift
+# Toolchains the lab never uses, deleted only when / is short of space (this takes 1-3 min, and
+# public 4-vCPU runners already had 85-88 GiB free in the probe). Only the throwaway runner VM is touched.
+if [ "$before" -lt "$MIN_FREE_GB" ] || [ "${FREE_DISK_FORCE:-0}" = 1 ]; then
+  sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+    /opt/hostedtoolcache/CodeQL /usr/share/swift
+fi
 freed_s=$(since "$t")
 root_free=$(df -BG --output=avail / | tail -1 | tr -dc 0-9)
 mnt_free=0

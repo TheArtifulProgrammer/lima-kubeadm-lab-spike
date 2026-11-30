@@ -43,7 +43,7 @@ runner had 2 vCPUs; RED otherwise.
 The workflows refuse to run anywhere except a GitHub-hosted runner (`RUNNER_ENVIRONMENT`
 must be `github-hosted`). On that throwaway VM they:
 
-- delete preinstalled toolchains the lab does not use (`/usr/local/lib/android`,
+- if `/` has less free space than the run needs, delete preinstalled toolchains the lab does not use (`/usr/local/lib/android`,
   `/usr/share/dotnet`, `/opt/ghc`, `/usr/local/.ghcup`, `/opt/hostedtoolcache/CodeQL`,
   `/usr/share/swift`) to free disk;
 - install `qemu-system-x86`, `qemu-utils` and `ovmf` from Ubuntu with apt;
@@ -122,7 +122,7 @@ k8s/                 kubeadm config and test workload templates
 jq/                  readiness predicate, probe answers, verdict
 scripts/lib.sh       topology, timers, Lima and SSH wrappers, recording helpers
 scripts/host/        runner-side setup (guard, facts, disk, QEMU, Lima, sampler, images)
-scripts/guest/       run inside VMs over SSH (node prep, facts, VXLAN facts)
+scripts/guest/       run inside VMs over SSH (node prep, facts, VXLAN facts, a python3 ARP probe)
 scripts/*.sh         probe, bring-up, baseline, snapshot, cycles, report, collect
 ```
 

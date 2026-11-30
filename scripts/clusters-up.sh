@@ -31,7 +31,7 @@ sha256sum "$WORK/canal.yaml" | awk '{print $1}' >"$OUT/canal.sha256"
 grep -q 'canal_iface: ""' "$WORK/canal.yaml" || { echo "::error::canal.yaml has no empty canal_iface to set"; exit 1; }
 sed -i "s#canal_iface: \"\"#canal_iface: \"$LAB_IFACE\"#" "$WORK/canal.yaml"
 grep -q '"Network": "10.244.0.0/16"' "$WORK/canal.yaml" || echo "::warning::canal net-conf is not 10.244.0.0/16"
-bash "$ROOT/scripts/images.sh"
+bash "$ROOT/scripts/host/images.sh"
 
 # ---- kubeadm init (cp and ops in parallel) ----------------------------------------------------
 render_init() {

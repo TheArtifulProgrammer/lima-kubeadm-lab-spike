@@ -2,8 +2,8 @@
 # Pull the Canal and curl images once on the runner and import them into every Kubernetes node,
 # so that 4 VMs behind one NAT address do not each pull from Docker Hub anonymously.
 # Expects $WORK/canal.yaml (clusters-up.sh downloads it).
-# shellcheck source=lib.sh
-. "$(dirname "$0")/lib.sh"
+# shellcheck source=../lib.sh
+. "$(dirname "$0")/../lib.sh"
 load_config
 grep -oE 'image: *"?[^ "]+' "$WORK/canal.yaml" | awk '{print $2}' | tr -d '"' | sort -u >"$WORK/images.txt"
 echo docker.io/curlimages/curl:8.16.0 >>"$WORK/images.txt"
