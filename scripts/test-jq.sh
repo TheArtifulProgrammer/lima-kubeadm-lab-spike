@@ -25,6 +25,11 @@ r=$(jq -s --argjson ts "$ts" --argjson want 1 -f "$ROOT/jq/nodes-ok.jq" "$T/node
 [ "$r" = false ] && ok "nodes-ok tainted" || bad "nodes-ok tainted ($r)"
 r=$(jq -s --argjson ts "$ts" --argjson want 2 -f "$ROOT/jq/nodes-ok.jq" "$T/nodes.json" "$T/leases.json")
 [ "$r" = false ] && ok "nodes-ok count" || bad "nodes-ok count ($r)"
+# nodes-why.jq: names the Ready status, taints and lease age of each node.
+r=$(jq -rs --argjson ts "$((ts + 60))" -f "$ROOT/jq/nodes-why.jq" "$T/nodes-t.json" "$T/leases.json")
+[ "$r" = "n1:R=True,T=unreachable,L=-55" ] && ok "nodes-why" || bad "nodes-why ($r)"
+r=$(printf '' | jq -rs --argjson ts 1 -f "$ROOT/jq/nodes-why.jq")
+[ "$r" = no-nodes ] && ok "nodes-why empty" || bad "nodes-why empty ($r)"
 
 # probe-answers.jq: empty inputs and a small fact set both render.
 echo '{}' >"$T/empty.json"

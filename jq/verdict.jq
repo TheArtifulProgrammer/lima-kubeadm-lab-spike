@@ -53,7 +53,8 @@ def num: if type == "number" then . else null end;
              elif $u90 >= ($want - 2) and ($rmax // 999) < 120 and $nr == ($W | length) then "amber"
              else "fail" end),
     p50: $p50, p95: $p95, max: $rmax, under90: "\($u90)/\($want)",
-    evidence: "under 90 s \($u90)/\($want); p50 \($p50) p95 \($p95) max \($rmax) s; nproc \($R.nproc // "n/a")" } as $C5
+    misses: [$W[] | select((.readyS // -1) < 0 or .readyS >= 90) | {n, agedS, readyS, readyByCluster, lateReadyS}],
+    evidence: "under 90 s \($u90)/\($want); p50 \($p50) p95 \($p95) max \($rmax) s over \($nr) Ready cycles; misses \([$W[] | select((.readyS // -1) < 0 or .readyS >= 90) | "#\(.n) (aged \(.agedS) s): ready \(.readyByCluster | tojson), late \(.lateReadyS // {} | tojson)"] | join("; ")); nproc \($R.nproc // "n/a")" } as $C5
 
   # C6: RAM per VM recorded at pre-snapshot, after every restore and at the end
 | ( $insts | map({key: ., value: (

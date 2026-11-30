@@ -31,39 +31,96 @@ mutate() { # TAG: names the dirty objects and the dirty marker
   for n in "${NODES[@]}"; do ssh_cm "$n" "echo $i | sudo tee /var/lib/sl1/dirty >/dev/null; sync"; done
 }
 
-# apply_all TAG LABEL: parallel snapshot apply; "<inst> <rc> <secs> <warnings> <end epoch>" per line.
+# ssh_back INST LABEL: wait for a new SSH connection; "<inst> ok|fail <secs> <epoch>" to ssh-LABEL.txt.
+ssh_back() {
+  local n=$1 label=$2 s st
+  if s=$(wait_ssh "$n" 60); then st=ok; else st=fail; fi
+  echo "$n $st $s $EPOCHREALTIME" >>"$WORK/ssh-$label.txt"
+}
+
+# apply_all TAG LABEL [ssh]: parallel snapshot apply; "<inst> <rc> <secs> <warnings> <end epoch>" per line.
+# With "ssh" (VMs running), each VM's SSH-back wait starts as soon as its own apply returns, so a
+# fast VM is not charged for the slowest VM's apply.
 apply_all() {
-  local tag=$1 label=$2 n pids=()
+  local tag=$1 label=$2 sshw=${3:-} n pids=()
   : >"$WORK/apply-$label.txt"
   for n in "${NODES[@]}"; do
     ( t=$(now); rc=0
       LIMA_TIMEOUT=300 lima snapshot apply "$n" --tag "$tag" >"$OUT/logs/apply-$label-$n.log" 2>&1 || rc=$?
       w=$(grep -cE 'level=warn(ing)?.*msg="output:' "$OUT/logs/apply-$label-$n.log" || true)
-      echo "$n $rc $(since "$t") $w $EPOCHREALTIME" >>"$WORK/apply-$label.txt" ) & pids+=($!)
+      echo "$n $rc $(since "$t") $w $EPOCHREALTIME" >>"$WORK/apply-$label.txt"
+      if [ "$sshw" = ssh ]; then ssh_back "$n" "$label"; fi ) & pids+=($!)
   done
-  for n in "${pids[@]}"; do wait "$n"; done
+  for n in "${pids[@]}"; do wait "$n" || true; done
 }
 
 stop_all() { local n pids=(); for n in "${NODES[@]}"; do stop_inst "$n" & pids+=($!); done; for n in "${pids[@]}"; do wait "$n"; done; }
-start_all() { # LABEL: cp first (it brings the usernet daemon up), then the rest in parallel
-  local label=$1 n rc=0 pids=()
+start_all() { # LABEL [ssh]: cp first (it brings the usernet daemon up), then the rest in parallel.
+  # With "ssh", each VM's SSH-back wait starts as soon as its own start returns (cold cycles).
+  local label=$1 sshw=${2:-} n rc=0 pids=()
   start_inst cp "$label" || rc=1
-  for n in w1 w2 ops; do start_inst "$n" "$label" & pids+=($!); done
+  if [ "$sshw" = ssh ]; then ssh_back cp "$label"; fi
+  for n in w1 w2 ops; do
+    ( r=0; start_inst "$n" "$label" || r=1
+      if [ "$sshw" = ssh ]; then ssh_back "$n" "$label"; fi
+      exit "$r" ) & pids+=($!)
+  done
   for n in "${pids[@]}"; do wait "$n" || rc=1; done
   return "$rc"
 }
 
+# diag_cluster CLUSTER LABEL: cluster state and kubelet journals, written when a cluster misses Ready.
+diag_cluster() {
+  local c=$1 label=$2 n members
+  if [ "$c" = cp ]; then members=(cp w1 w2); else members=(ops); fi
+  {
+    echo "== $c describe nodes"; SSH_TIMEOUT=30 kc "$c" describe nodes
+    echo "== $c leases"; SSH_TIMEOUT=30 kc "$c" -n kube-node-lease get leases -o yaml
+    echo "== $c pods"; SSH_TIMEOUT=30 kc "$c" get pods -A -o wide
+    echo "== $c events"; SSH_TIMEOUT=30 kc "$c" get events -A --sort-by=.lastTimestamp | tail -n 100
+    for n in "${members[@]}"; do
+      echo "== $n date (guest UTC; host $(date -u +%FT%TZ))"; SSH_TIMEOUT=20 ssh_node "$n" date -u +%FT%T.%NZ
+      echo "== $n kubelet journal"; SSH_TIMEOUT=30 ssh_node "$n" sudo journalctl -u kubelet -n 300 --no-pager
+      echo "== $n crictl ps -a"; SSH_TIMEOUT=30 ssh_node "$n" sudo crictl ps -a
+    done
+  } >"$OUT/cycles/$label-$c-diag.txt" 2>&1 || true
+}
+
+# poll_once CLUSTER TS LOG E: one readiness poll; appends "<E> true" or "<E> false <reasons>" to LOG
+# (reasons from jq/nodes-why.jq) and prints true or false.
+poll_once() {
+  local c=$1 ts=$2 log=$3 e=$4 out ok why
+  out=$(SSH_TIMEOUT=15 ssh_cm "$c" "sudo kubectl --kubeconfig /etc/kubernetes/admin.conf --request-timeout=5s get nodes -o json && sudo kubectl --kubeconfig /etc/kubernetes/admin.conf --request-timeout=5s -n kube-node-lease get leases -o json" 2>/dev/null || true)
+  ok=$(jq -s --argjson ts "$ts" --argjson want "${WANT[$c]}" -f "$ROOT/jq/nodes-ok.jq" <<<"$out" 2>/dev/null || echo false)
+  if [ "$ok" = true ]; then
+    echo "$e true" >>"$log"
+  else
+    why=$(jq -rs --argjson ts "$ts" -f "$ROOT/jq/nodes-why.jq" <<<"$out" 2>/dev/null || echo no-answer)
+    echo "$e false ${why:-no-answer}" >>"$log"
+  fi
+  echo "$ok"
+}
+
 # ready_poll CLUSTER TS T0 LABEL: first poll of a >= 20 s run of OK polls, seconds since T0 (-1 on timeout).
+# On timeout it dumps diagnostics, then keeps polling (not counted as Ready) until LATE_DEADLINE to
+# record when, if ever, the cluster recovers: "<cluster> <first OK poll s | -1>" in late-LABEL.txt.
 ready_poll() {
-  local c=$1 ts=$2 t0=$3 label=$4 first="" e ok out flaps=0 log
+  local c=$1 ts=$2 t0=$3 label=$4 first="" e ok flaps=0 log
   log="$OUT/cycles/$label-$c.poll"
   : >"$log"
   while :; do
     e=$(since "$t0")
-    if awk -v e="$e" -v d="$READY_DEADLINE" 'BEGIN{exit !(e>d)}'; then echo "$c -1 $flaps" >>"$WORK/ready-$label.txt"; return 0; fi
-    out=$(SSH_TIMEOUT=15 ssh_cm "$c" "sudo kubectl --kubeconfig /etc/kubernetes/admin.conf --request-timeout=5s get nodes -o json && sudo kubectl --kubeconfig /etc/kubernetes/admin.conf --request-timeout=5s -n kube-node-lease get leases -o json" 2>/dev/null || true)
-    ok=$(jq -s --argjson ts "$ts" --argjson want "${WANT[$c]}" -f "$ROOT/jq/nodes-ok.jq" <<<"$out" 2>/dev/null || echo false)
-    echo "$e $ok" >>"$log"
+    if awk -v e="$e" -v d="$READY_DEADLINE" 'BEGIN{exit !(e>d)}'; then
+      echo "$c -1 $flaps" >>"$WORK/ready-$label.txt"
+      diag_cluster "$c" "$label"
+      while :; do
+        e=$(since "$t0")
+        if awk -v e="$e" -v d="${LATE_DEADLINE:-600}" 'BEGIN{exit !(e>d)}'; then echo "$c -1" >>"$WORK/late-$label.txt"; return 0; fi
+        if [ "$(poll_once "$c" "$ts" "$log" "$e")" = true ]; then echo "$c $e" >>"$WORK/late-$label.txt"; return 0; fi
+        sleep 2
+      done
+    fi
+    ok=$(poll_once "$c" "$ts" "$log" "$e")
     if [ "$ok" = true ]; then
       [ -n "$first" ] || first=$e
       if awk -v e="$e" -v f="$first" 'BEGIN{exit !(e-f>=20)}'; then echo "$c $first $flaps" >>"$WORK/ready-$label.txt"; return 0; fi
@@ -75,8 +132,9 @@ ready_poll() {
   done
 }
 
-# absent CLUSTER KIND NAME: true only when the API answers NotFound.
-absent() { kc "$1" get "$2" "$3" 2>&1 | grep -q NotFound; }
+# absent CLUSTER KIND NAME: true only when the API answers NotFound. (Not "kc ... | grep": kubectl
+# exits 1 on NotFound, and pipefail would turn every match into a failure.)
+absent() { local o; o=$(kc "$1" get "$2" "$3" 2>&1 || true); grep -q NotFound <<<"$o"; }
 
 # wait_api CLUSTER CAP: until the API server answers /readyz.
 wait_api() {
@@ -122,39 +180,46 @@ after_restore() {
   # 4. SSH back. The reference is each VM's apply end, or its start end in a cold cycle (the VM
   # is stopped while a cold snapshot is applied, and limactl start returns only once SSH answers).
   awk -v l="$label" '$2==l' "$OUT/start.txt" >"$WORK/starts-$label.txt" 2>/dev/null || : >"$WORK/starts-$label.txt"
-  : >"$WORK/ssh-$label.txt"
+  # apply_all/start_all with "ssh" already measured each VM; fill in any VM that has no line.
+  touch "$WORK/ssh-$label.txt"
   for n in "${NODES[@]}"; do
-    ( if s=$(wait_ssh "$n" 60); then st=ok; else st=fail; fi
-      echo "$n $st $s $EPOCHREALTIME" >>"$WORK/ssh-$label.txt" ) & pids+=($!)
+    if ! awk -v n="$n" '$1==n{f=1} END{exit !f}' "$WORK/ssh-$label.txt"; then ssh_back "$n" "$label" & pids+=($!); fi
   done
-  for n in "${pids[@]}"; do wait "$n"; done
+  for n in "${pids[@]}"; do wait "$n" || true; done
   open_all
   # 5. clock: offset, step (warm/poweron always; cold only if off by > 1 s), offset again
   : >"$WORK/clock-$label.txt"
   pids=()
   for n in "${NODES[@]}"; do
-    ( pre=$(offset "$n"); stepped=false
-      if [ "$kind" != cold ] || awk -v o="${pre%% *}" 'BEGIN{exit !(o>1 || o<-1)}'; then step_clock "$n" "$aged"; stepped=true; fi
-      post=$(offset "$n")
+    # A node that cannot be reached records "x x" (no number), which fails the cycle instead of the script.
+    ( pre=$(offset "$n" || echo "x x"); stepped=false
+      if [ "$kind" != cold ] || awk -v o="${pre%% *}" 'BEGIN{exit !(o>1 || o<-1)}'; then
+        if step_clock "$n" "$aged"; then stepped=true; else stepped=failed; fi
+      fi
+      post=$(offset "$n" || echo "x x")
       echo "$n $pre $post $stepped" >>"$WORK/clock-$label.txt" ) & pids+=($!)
   done
-  for n in "${pids[@]}"; do wait "$n"; done
+  for n in "${pids[@]}"; do wait "$n" || true; done
   local ts
   ts=$(awk -v t="$EPOCHREALTIME" -v a="$aged" 'BEGIN{printf "%d", t+a-2}')
   # 6. recipe B: restart kubelet after the step
   if [ "$RECIPE" = B ]; then for n in "${NODES[@]}"; do ssh_cm "$n" sudo systemctl restart kubelet & done; wait; fi
   # 7. readiness on both clusters in parallel
   : >"$WORK/ready-$label.txt"
+  : >"$WORK/late-$label.txt"
   pids=()
   for c in "${CLUSTERS[@]}"; do ready_poll "$c" "$ts" "$t0" "$label" & pids+=($!); done
-  for c in "${pids[@]}"; do wait "$c"; done
+  for c in "${pids[@]}"; do wait "$c" || true; done
   # 8. reset and identity
-  local resetk8s=true idj='{}' f b
-  absent cp configmap "dirty-$label" || resetk8s=false
-  absent cp deployment "dirty-$label" || resetk8s=false
-  if [ "${OPS_K8S:-1}" = 1 ]; then absent ops configmap "dirty-$label" || resetk8s=false; fi
-  if [ -n "${PREV_FRESH:-}" ]; then absent cp pod "$PREV_FRESH" || resetk8s=false; fi
-  [ "$(kc cp get configmap sl1-ready -o jsonpath='{.data.nonce}' 2>/dev/null)" = "${NONCE[cp]}" ] || resetk8s=false
+  local resetk8s=true idj='{}' f b rd_cm=true rd_dep=true rd_ops=true rd_prev=true rd_nonce=true resetd
+  absent cp configmap "dirty-$label" || rd_cm=false
+  absent cp deployment "dirty-$label" || rd_dep=false
+  if [ "${OPS_K8S:-1}" = 1 ]; then absent ops configmap "dirty-$label" || rd_ops=false; fi
+  if [ -n "${PREV_FRESH:-}" ]; then absent cp pod "$PREV_FRESH" || rd_prev=false; fi
+  [ "$(kc cp get configmap sl1-ready -o jsonpath='{.data.nonce}' 2>/dev/null)" = "${NONCE[cp]}" ] || rd_nonce=false
+  if [ "$rd_cm$rd_dep$rd_ops$rd_prev$rd_nonce" != truetruetruetruetrue ]; then resetk8s=false; fi
+  resetd=$(jq -cn --argjson a "$rd_cm" --argjson b "$rd_dep" --argjson c "$rd_ops" --argjson d "$rd_prev" --argjson e "$rd_nonce" \
+    '{dirtyConfigMapGone:$a, dirtyDeploymentGone:$b, opsDirtyConfigMapGone:$c, prevFreshPodGone:$d, readyNonceInApi:$e}')
   for n in "${NODES[@]}"; do
     f=$(identity_json "$n" 2>/dev/null || echo '{}')
     echo "$f" >"$OUT/identity/$n-$label.json"
@@ -191,10 +256,10 @@ after_restore() {
   # 11. one line per cycle
   jq -cn --arg kind "$kind" --argjson n "$i" --argjson aged "$aged" --arg boot "$boot" \
     --rawfile apply "$WORK/apply-$label.txt" --rawfile ssh "$WORK/ssh-$label.txt" --rawfile clock "$WORK/clock-$label.txt" \
-    --rawfile ready "$WORK/ready-$label.txt" --rawfile starts "$WORK/starts-$label.txt" --argjson t0 "$t0" --argjson id "$idj" --argjson resetk8s "$resetk8s" \
+    --rawfile ready "$WORK/ready-$label.txt" --rawfile late "$WORK/late-$label.txt" --rawfile starts "$WORK/starts-$label.txt" --argjson t0 "$t0" --argjson id "$idj" --argjson resetk8s "$resetk8s" --argjson resetd "$resetd" \
     --arg curls "$curls" --arg opsc "$opsc" --arg fresh "$fr" --argjson workloadS "$workload_s" --arg mesh "$mesh" \
     --argjson flux "$flux" --argjson events "$events" --argjson running "$running" --argjson aborts "$aborts" \
-    --argjson disks "$disks" --argjson opsk8s "${OPS_K8S:-1}" --argjson startS "$(cat "$WORK/start-$label.json" 2>/dev/null || echo '{}')" '
+    --argjson disks "$disks" --argjson opsk8s "${OPS_K8S:-1}" --argjson nclusters "${#CLUSTERS[@]}" --argjson nnodes "${#NODES[@]}" --argjson startS "$(cat "$WORK/start-$label.json" 2>/dev/null || echo '{}')" '
     def rows($s): $s | split("\n") | map(select(length>0) | split(" "));
     (rows($apply) | map({key:.[0], value:{rc:(.[1]|tonumber), s:(.[2]|tonumber), w:(.[3]|tonumber), end:(.[4]|tonumber)}}) | from_entries) as $ap
     | (rows($ssh) | map({key:.[0], value:{ok:(.[1]=="ok"), wait:(.[2]|tonumber), at:(.[3]|tonumber)}}) | from_entries) as $ss
@@ -207,14 +272,15 @@ after_restore() {
     | {kind:$kind, n:$n, agedS:$aged, bootExpected:$boot, startS:$startS,
        applyRc:($ap|map_values(.rc)), applyS:($ap|map_values(.s)), applyWarnings:($ap|map_values(.w)),
        applyMaxS:([$ap[].s]|max), sshOk:($ss|map_values(.ok)), sshBackS:$back,
-       sshBackMaxS:(if ([$ss[].ok]|all) then ([$back[]]|max) else -1 end),
+       sshBackMaxS:(if ($ss|length) == $nnodes and ([$ss[].ok]|all) then ([$back[]]|max) else -1 end),
        sshFromT0S:($ss|map_values(.at - $t0)),
        offsetPreS:($ck|map_values(.pre)), offsetPostS:($ck|map_values(.post)), offsetErrS:($ck|map_values(.err)),
        stepped:($ck|map_values(.stepped)),
-       offsetPreMinS:([$ck[].pre | numbers]|min), offsetPostMaxAbsS:(if ([$ck[].post | numbers] | length) == ($ck | length) then ([$ck[] | (.post - $aged) | fabs] | max) else null end),
-       readyByCluster:$rd, readyS:(if ([$rd[].s]|any(. < 0)) or ($rd|length)==0 then -1 else ([$rd[].s]|max) end),
+       offsetPreMinS:([$ck[].pre | numbers]|min), offsetPostMaxAbsS:(if ([$ck[].post | numbers] | length) == $nnodes then ([$ck[] | (.post - $aged) | fabs] | max) else null end),
+       readyByCluster:$rd, readyS:(if ([$rd[].s]|any(. < 0)) or ($rd|length) < $nclusters then -1 else ([$rd[].s]|max) end),
+       lateReadyS:(rows($late) | map({key:.[0], value:(.[1]|tonumber)}) | from_entries),
        flaps:([$rd[].flaps]|add // 0), nodeNotReadyEvents:$events, flapped:((([$rd[].flaps]|add // 0) > 0)),
-       resetK8s:$resetk8s, identity:$id,
+       resetK8s:$resetk8s, resetDetail:$resetd, identity:$id,
        resetOk:($resetk8s and ([$id[] | .ready and .dirtyGone] | all)),
        bootIdOk:([$id[].boot] | all),
        identityOk:([$id[] | .hostname and .machineId and .hostKeys and .keyscan and .lab0 and .eth0] | all),
@@ -222,7 +288,7 @@ after_restore() {
        workloadS:$workloadS, labMesh:$mesh, macFlux:$flux, allRunning:$running, abortLines:$aborts, diskBytes:$disks,
        ramUsedMiB:($id|map_values(.usedMiB)), ramAvailMiB:($id|map_values(.availMiB)), qemuRssMiB:($id|map_values(.qemuRssMiB)),
        oomKill:($id|map_values(.oomKill))}
-    | .pass = (([.applyRc[]]|all(.==0)) and ([.applyWarnings[]]|all(.==0)) and .resetOk and .bootIdOk and .identityOk
+    | .pass = ((.applyRc|length) == $nnodes and ([.applyRc[]]|all(.==0)) and ([.applyWarnings[]]|all(.==0)) and .resetOk and .bootIdOk and .identityOk
                and (.offsetPostMaxAbsS != null and .offsetPostMaxAbsS <= 1.0) and (.readyS >= 0) and ((.curls|split("/")) as $c | $c[0]==$c[1])
                and ((.opsCurls|split("/")) as $o | $o[0]==$o[1]) and .freshOk and ((.labMesh|split("/")) as $m | $m[0]==$m[1])
                and .macFlux==0 and .allRunning)' >>"$OUT/cycles.jsonl"
@@ -236,7 +302,8 @@ case $kind in
     for i in $(seq 1 "$count"); do
       label="warm-$i"; aged=$(aged_for "$i")
       mutate "$label"; sleep "$DWELL"; close_all
-      t0=$(now); apply_all ready "$label"
+      : >"$WORK/ssh-$label.txt"
+      t0=$(now); apply_all ready "$label" ssh
       after_restore warm "$i" "$t0" same "$aged" "$label"
       if [ "$(tail -n 1 "$OUT/cycles.jsonl" | jq -r .readyS)" = -1 ]; then misses=$((misses + 1)); else misses=0; fi
       if [ "$misses" -ge 2 ]; then echo "::warning::2 consecutive warm cycles missed Ready; stopping the warm loop at $i"; rec CYC warmAbortedAt "$i"; break; fi
@@ -248,7 +315,8 @@ case $kind in
       t0=$(now)
       start_all "$label" || echo "::warning::start failed in $label"
       for n in "${NODES[@]}"; do awk -v n="$n" -v l="$label" '$1==n && $2==l{print $3}' "$OUT/start.txt" | jq -R --arg n "$n" '{($n):(.|tonumber)}'; done | jq -cs add >"$WORK/start-$label.json"
-      apply_all ready "$label"
+      : >"$WORK/ssh-$label.txt"
+      apply_all ready "$label" ssh
       after_restore poweron "$i" "$t0" same 0 "$label"
     done ;;
   cold)
@@ -270,7 +338,8 @@ case $kind in
       mutate "$label"; close_all; stop_all
       t0=$(now)
       apply_all ready-cold "$label"
-      start_all "$label" || echo "::warning::start failed in $label"
+      : >"$WORK/ssh-$label.txt"
+      start_all "$label" ssh || echo "::warning::start failed in $label"
       for n in "${NODES[@]}"; do awk -v n="$n" -v l="$label" '$1==n && $2==l{print $3}' "$OUT/start.txt" | jq -R --arg n "$n" '{($n):(.|tonumber)}'; done | jq -cs add >"$WORK/start-$label.json"
       after_restore cold "$i" "$t0" changed 0 "$label"
       if [ -f "$LIMA_HOME/_networks/sl1/leases.json" ]; then cp "$LIMA_HOME/_networks/sl1/leases.json" "$OUT/cycles/$label-leases.json"; fi

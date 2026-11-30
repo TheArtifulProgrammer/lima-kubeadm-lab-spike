@@ -57,4 +57,4 @@ jq -n --slurpfile f "$WORK/facts-merged.json" --slurpfile r "$OUT/runner.json" -
 } | summary
 v=$(jq -r .verdict "$OUT/results.json")
 echo "verdict: $v"
-[ "$v" != RED ]
+if [ "$v" = RED ]; then echo "::error::S-L1 verdict RED (see results.json and the step summary)"; exit 1; fi

@@ -4,6 +4,7 @@
 # shellcheck source=lib.sh
 . "$(dirname "$0")/lib.sh"
 set +e
+trap - ERR
 d="$OUT/logs/lima"
 mkdir -p "$d"
 if [ -d "$LIMA_HOME" ]; then
@@ -25,6 +26,17 @@ if [ -d "$LIMA_HOME" ]; then
     [ -f "$net/leases.json" ] && cp "$net/leases.json" "$d/$nn.leases.json"
   done
   [ -f "$LIMA_HOME/_config/networks.yaml" ] && cp "$LIMA_HOME/_config/networks.yaml" "$d/"
+fi
+# Cluster state and kubelet journals at the end of the run, over fresh SSH connections.
+if [ -s "$OUT/config.json" ] && [ -s "$WORK/known_hosts" ]; then
+  load_config
+  for n in "${NODES[@]}"; do
+    SSH_TIMEOUT=30 ssh_node "$n" sudo journalctl -u kubelet -n 300 --no-pager >"$OUT/logs/kubelet-$n.log" 2>&1
+  done
+  for c in "${CLUSTERS[@]}"; do
+    SSH_TIMEOUT=30 ssh_node "$c" sudo kubectl --kubeconfig /etc/kubernetes/admin.conf get events -A --sort-by=.lastTimestamp >"$OUT/logs/events-$c.txt" 2>&1
+    SSH_TIMEOUT=30 ssh_node "$c" sudo kubectl --kubeconfig /etc/kubernetes/admin.conf describe nodes >"$OUT/logs/describe-nodes-$c.txt" 2>&1
+  done
 fi
 ps -eo user,pid,rss,args | grep -E '[l]imactl|[q]emu-system' >"$OUT/logs/processes.txt"
 df -h >"$OUT/logs/df-end.txt"
