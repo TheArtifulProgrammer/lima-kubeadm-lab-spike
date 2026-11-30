@@ -46,9 +46,9 @@ for n in cp w1 w2; do
   v=$(ssh_node "$n" sudo bash -s <"$ROOT/scripts/guest/vxlan-facts.sh" | kv2json)
   # (an if, not "[ ] && echo": the loop's status feeds pipefail and would end the script)
   peers=$(for p in cp w1 w2; do if [ "$p" != "$n" ]; then echo "${LABIP[$p]}"; fi; done | sort | paste -sd, -)
-  vt=$(jq -c --arg n "$n" --argjson v "$v" --arg ip "${LABIP[$n]}" --arg peers "$peers" \
+  vt=$(jq -c --arg n "$n" --argjson v "$v" --arg ip "${LABIP[$n]}" --arg peers "$peers" --arg iface "$LAB_IFACE" \
     '. + {($n): ($v + {localOk:($v.vxlan_local==$ip),
-       linkOk:(($v.vxlan_link_ifindex // "")==($v.lab0_ifindex // "-") or ($v.lab0_ifindex // "")==""),
+       linkOk:(($v.vxlan_link // $v.vxlan_link_ifindex // "") as $l | $l == $iface or $l == ($v.lab0_ifindex // "-")),
        fdbOk:(($peers|split(",")) - ($v.fdb_dsts|split(",")) | length==0)})}' <<<"$vt")
 done
 rec BASE vteps "$vt"

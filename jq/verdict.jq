@@ -4,6 +4,8 @@
 def frac($s): ($s // "0/0") | split("/") | map(tonumber? // 0);
 def full($s): frac($s) as $x | ($x[1] > 0 and $x[0] == $x[1]);
 def num: if type == "number" then . else null end;
+# flannel.1's underlying device is the lab interface (iproute2 JSON names it; older versions give an ifindex).
+def onlab($iface): (.vxlan_link // .vxlan_link_ifindex // "") as $l | $l == $iface or ($l != "" and $l == (.lab0_ifindex // "-"));
 
 ($f[0] // {}) as $F | ($r[0] // {}) as $R | ($k[0] // {}) as $K | ($d[0] // {}) as $D | ($c // []) as $C
 | ($F.BASE // {}) as $B | ($F.UP // {}) as $U | ($F.K8S // {}) as $K8 | ($F.SNAP // {}) as $S
@@ -12,6 +14,7 @@ def num: if type == "number" then . else null end;
 | (($cfg.nodes // []) | map(.inst)) as $insts
 | (($R.nproc // 0) >= 4) as $big
 | ($cfg.labNet // "macvlan") as $net
+| (if $net == "macvlan" then "lab0" else "eth0" end) as $labIface
 | ((($cfg.cycles // 20) | tonumber? ) // 20) as $want
 | def keyed($o; $p): [$o | to_entries[] | select(.key | startswith($p)) | .value];
 
@@ -30,10 +33,10 @@ def num: if type == "number" then . else null end;
 
   # C3: kubeadm 1.37 + Canal VXLAN across nodes
 | ( ($B.nodesMain.ok // false) and (if ($cfg.opsK8s // true) then ($B.nodesOps.ok // false) else true end)
-    and ((($B.vteps // {}) | [.[]] | length) == 3) and all(($B.vteps // {})[]; .localOk and .fdbOk)
+    and ((($B.vteps // {}) | [.[]] | length) == 3) and all(($B.vteps // {})[]; .localOk and .fdbOk and onlab($labIface))
     and ($B.mtu.ok // false) and full($B.curls) and (if ($cfg.opsK8s // true) then full($B.opsCurls) else true end) ) as $c3ok
 | { result: (if $c3ok then "pass" else "fail" end),
-    evidence: "nodes main ok \($B.nodesMain.ok // "n/a") ops ok \($B.nodesOps.ok // "n/a"); VTEPs ok \(all(($B.vteps // {})[]; .localOk and .fdbOk)); MTU \($B.mtu.ok // "n/a"); curls \($B.curls // "n/a"), ops \($B.opsCurls // "n/a")" } as $C3
+    evidence: "nodes main ok \($B.nodesMain.ok // "n/a") ops ok \($B.nodesOps.ok // "n/a"); VTEPs (local IP, peers in FDB, on \($labIface)) ok \(all(($B.vteps // {})[]; .localOk and .fdbOk and onlab($labIface))); MTU \($B.mtu.ok // "n/a"); curls \($B.curls // "n/a"), ops \($B.opsCurls // "n/a")" } as $C3
 
   # C4: warm restores reset the lab and keep identity; identity also holds across power-on and cold cycles
 | ($W | map(select(.pass)) | length) as $wpass

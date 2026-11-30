@@ -165,7 +165,13 @@ spec:
     args: ["netexec", "--http-port=8080"]
     readinessProbe: {httpGet: {path: /hostname, port: 8080}, periodSeconds: 1}
 EOF
-  if SSH_TIMEOUT=80 kc cp wait --for=condition=Ready "pod/fresh-$i" --timeout=60s >/dev/null 2>&1; then
+  local ready=false
+  if SSH_TIMEOUT=80 kc cp wait --for=condition=Ready "pod/fresh-$i" --timeout=60s >/dev/null 2>&1; then ready=true; fi
+  # A slow or failed fresh pod: keep its events (sandbox, CNI, image, probe) for the artifact.
+  if [ "$ready" != true ] || awk -v s="$(since "$t")" 'BEGIN{exit !(s>10)}'; then
+    SSH_TIMEOUT=30 kc cp describe pod "fresh-$i" >"$OUT/cycles/$i-fresh-describe.txt" 2>&1 || true
+  fi
+  if [ "$ready" = true ]; then
     ip=$(kc cp get pod "fresh-$i" -o jsonpath='{.status.podIP}')
     got=$(curl_hostname cp echo-w1 "http://$ip:8080/hostname")
     [ "$got" = "fresh-$i" ] && { echo "true $(since "$t")"; return 0; }
