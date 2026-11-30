@@ -1,6 +1,7 @@
 name: probe
 # Cheap first look (P0-P9 in README): three tiny Lima VMs per runner, no Kubernetes.
 # Three samples run at once so that more than one runner pool may be seen.
+# Start it with: gh workflow run probe.yml
 on:
   workflow_dispatch:
     inputs:
