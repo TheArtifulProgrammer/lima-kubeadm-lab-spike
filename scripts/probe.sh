@@ -141,7 +141,7 @@ p3b_lab0() {
   sleep 1
   recs P3b tcpHttpCode "$(ssh_node a curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://10.10.0.22:8000/ || true)"
   ssh_node b "pkill -f '[h]ttp.server 8000'" || true
-  chk P3b mtu1500 ssh_node a ping -c 2 -W 1 -M do -s 1472 -I lab0 10.10.0.22
+  chk P3b mtu1500 ssh_node a ping -c 2 -W 1 -M "do" -s 1472 -I lab0 10.10.0.22
 }
 
 p3c_flux() {
@@ -165,8 +165,8 @@ p3d_vxlan() {
   ssh_node b "sudo ip link add vxp type vxlan id 4242 dstport 8472 local 10.10.0.22 remote 10.10.0.21 dev lab0 && sudo ip addr add 172.31.42.2/30 dev vxp && sudo ip link set vxp up"
   rec P3d vxpMtu "$(ssh_node a ip -j link show vxp | jq '.[0].mtu')"
   chk P3d ping ssh_node a ping -c 3 -W 1 172.31.42.2
-  chk P3d mtu1422 ssh_node a ping -c 2 -W 1 -M do -s 1422 172.31.42.2
-  if ssh_node a ping -c 1 -W 1 -M do -s 1423 172.31.42.2; then rec P3d mtu1423Refused false; else rec P3d mtu1423Refused true; fi
+  chk P3d mtu1422 ssh_node a ping -c 2 -W 1 -M "do" -s 1422 172.31.42.2
+  if ssh_node a ping -c 1 -W 1 -M "do" -s 1423 172.31.42.2; then rec P3d mtu1423Refused false; else rec P3d mtu1423Refused true; fi
   ssh_node a sudo ip link del vxp || true
   ssh_node b sudo ip link del vxp || true
 }

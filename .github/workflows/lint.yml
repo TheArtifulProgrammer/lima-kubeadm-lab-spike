@@ -38,10 +38,14 @@ jobs:
       - name: bash -n
         run: git ls-files -z '*.sh' | xargs -0 -n1 bash -n
       - name: shellcheck
+        if: success() || failure()
         run: git ls-files -z '*.sh' | xargs -0 shellcheck -x -S warning
       - name: yamllint
+        if: success() || failure()
         run: yamllint -s .
       - name: actionlint
+        if: success() || failure()
         run: '"$RUNNER_TEMP/actionlint" -color'
       - name: jq programs
+        if: success() || failure()
         run: bash scripts/test-jq.sh
