@@ -28,6 +28,10 @@ r=$(jq -s --argjson ts "$ts" --argjson want 2 -f "$ROOT/jq/nodes-ok.jq" "$T/node
 # nodes-why.jq: names the Ready status, taints and lease age of each node.
 r=$(jq -rs --argjson ts "$((ts + 60))" -f "$ROOT/jq/nodes-why.jq" "$T/nodes-t.json" "$T/leases.json")
 [ "$r" = "n1:R=True,T=unreachable,L=-55" ] && ok "nodes-why" || bad "nodes-why ($r)"
+jq '.items[0].status.conditions=[{"type":"Ready","status":"False","reason":"KubeletNotReady","message":"PLEG is not healthy: x"}]
+    | .items[0].spec.taints=[{"key":"node.kubernetes.io/not-ready","effect":"NoExecute"}]' "$T/nodes.json" >"$T/nodes-f.json"
+r=$(jq -rs --argjson ts "$((ts + 60))" -f "$ROOT/jq/nodes-why.jq" "$T/nodes-f.json" "$T/leases.json")
+[ "$r" = "n1:R=False/KubeletNotReady/PLEG_is_not_healthy:_x,T=not-ready/NE,L=-55" ] && ok "nodes-why not ready" || bad "nodes-why not ready ($r)"
 r=$(printf '' | jq -rs --argjson ts 1 -f "$ROOT/jq/nodes-why.jq")
 [ "$r" = no-nodes ] && ok "nodes-why empty" || bad "nodes-why empty ($r)"
 

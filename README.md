@@ -105,7 +105,7 @@ Each job writes a summary on the run page and uploads an artifact (14 days):
 - **s-l1** → `s-l1-<run id>-<attempt>`: `results.json` (config, bring-up timings,
   baseline, one entry per cycle, RAM per VM and for the host, criteria C1-C6, verdict),
   `cycles.jsonl`, `cycles/` (per-cycle readiness polls, VXLAN facts, diagnostics for slow
-  fresh pods or missed readiness), `host-sampler.csv`, `qemu-sampler.csv`,
+  fresh pods and slow or missed readiness), `host-sampler.csv`, `qemu-sampler.csv`,
   `lima-attestation.json` and `logs/`. Each cycle also records kube-system container
   restarts, so restarts caused by a restore or a clock step are visible.
 

@@ -86,6 +86,29 @@ diag_cluster() {
   } >"$OUT/cycles/$label-$c-diag.txt" 2>&1 || true
 }
 
+# diag_early CLUSTER LABEL: a capture taken while a cluster is still not Ready well past the usual
+# recovery time (EARLY_DIAG_S): node objects (conditions with heartbeat times, taints with
+# timeAdded), the controller-manager and scheduler leader Leases, recent events, the control
+# plane's controller-manager, apiserver and etcd logs, and every member's kubelet journal.
+diag_early() {
+  local c=$1 label=$2 n p members
+  if [ "$c" = cp ]; then members=(cp w1 w2); else members=(ops); fi
+  {
+    echo "== $c host UTC $(date -u +%FT%T.%NZ)"
+    echo "== $c nodes"; SSH_TIMEOUT=30 kc "$c" --request-timeout=10s get nodes -o yaml
+    echo "== $c leader leases"; SSH_TIMEOUT=30 kc "$c" --request-timeout=10s -n kube-system get lease kube-controller-manager kube-scheduler -o yaml
+    echo "== $c events"; SSH_TIMEOUT=30 kc "$c" --request-timeout=10s get events -A --sort-by=.lastTimestamp | tail -n 60
+    for p in kube-controller-manager kube-apiserver etcd; do
+      echo "== $c $p log (crictl, last 150 lines)"
+      SSH_TIMEOUT=30 ssh_node "$c" "sudo crictl logs --timestamps --tail 150 \$(sudo crictl ps -q --name $p | head -n 1)"
+    done
+    for n in "${members[@]}"; do
+      echo "== $n guest UTC"; SSH_TIMEOUT=20 ssh_node "$n" date -u +%FT%T.%NZ
+      echo "== $n kubelet journal (last 200 entries)"; SSH_TIMEOUT=30 ssh_node "$n" sudo journalctl -u kubelet -n 200 --no-pager
+    done
+  } >"$OUT/cycles/$label-$c-early.txt" 2>&1 || true
+}
+
 # poll_once CLUSTER TS LOG E: one readiness poll; appends "<E> true" or "<E> false <reasons>" to LOG
 # (reasons from jq/nodes-why.jq) and prints true or false.
 poll_once() {
@@ -102,28 +125,41 @@ poll_once() {
 }
 
 # ready_poll CLUSTER TS T0 LABEL: first poll of a >= 20 s run of OK polls, seconds since T0 (-1 on timeout).
-# On timeout it dumps diagnostics, then keeps polling (not counted as Ready) until LATE_DEADLINE to
-# record when, if ever, the cluster recovers: "<cluster> <first OK poll s | -1>" in late-LABEL.txt.
+# If the cluster is still not OK after EARLY_DIAG_S (60 s for warm cycles, 120 s for power-on and
+# cold cycles, both past their usual recovery), diag_early runs once in the background; the poll
+# timing is unaffected. On timeout it dumps diagnostics, then keeps polling (not counted as Ready)
+# until LATE_DEADLINE to record when, if ever, the cluster recovers: "<cluster> <first OK poll s | -1>"
+# in late-LABEL.txt.
 ready_poll() {
-  local c=$1 ts=$2 t0=$3 label=$4 first="" e ok flaps=0 log
+  local c=$1 ts=$2 t0=$3 label=$4 first="" e ok flaps=0 log early="" edl
+  case $label in warm-*) edl=${EARLY_DIAG_S:-60} ;; *) edl=${EARLY_DIAG_S:-120} ;; esac
   log="$OUT/cycles/$label-$c.poll"
   : >"$log"
   while :; do
     e=$(since "$t0")
+    if [ -z "$early" ] && [ -z "$first" ] && awk -v e="$e" -v d="$edl" 'BEGIN{exit !(e>d)}'; then
+      diag_early "$c" "$label" & early=$!
+    fi
     if awk -v e="$e" -v d="$READY_DEADLINE" 'BEGIN{exit !(e>d)}'; then
       echo "$c -1 $flaps" >>"$WORK/ready-$label.txt"
       diag_cluster "$c" "$label"
       while :; do
         e=$(since "$t0")
-        if awk -v e="$e" -v d="${LATE_DEADLINE:-600}" 'BEGIN{exit !(e>d)}'; then echo "$c -1" >>"$WORK/late-$label.txt"; return 0; fi
-        if [ "$(poll_once "$c" "$ts" "$log" "$e")" = true ]; then echo "$c $e" >>"$WORK/late-$label.txt"; return 0; fi
+        if awk -v e="$e" -v d="${LATE_DEADLINE:-600}" 'BEGIN{exit !(e>d)}'; then
+          echo "$c -1" >>"$WORK/late-$label.txt"; if [ -n "$early" ]; then wait "$early" || true; fi; return 0
+        fi
+        if [ "$(poll_once "$c" "$ts" "$log" "$e")" = true ]; then
+          echo "$c $e" >>"$WORK/late-$label.txt"; if [ -n "$early" ]; then wait "$early" || true; fi; return 0
+        fi
         sleep 2
       done
     fi
     ok=$(poll_once "$c" "$ts" "$log" "$e")
     if [ "$ok" = true ]; then
       [ -n "$first" ] || first=$e
-      if awk -v e="$e" -v f="$first" 'BEGIN{exit !(e-f>=20)}'; then echo "$c $first $flaps" >>"$WORK/ready-$label.txt"; return 0; fi
+      if awk -v e="$e" -v f="$first" 'BEGIN{exit !(e-f>=20)}'; then
+        echo "$c $first $flaps" >>"$WORK/ready-$label.txt"; if [ -n "$early" ]; then wait "$early" || true; fi; return 0
+      fi
     else
       [ -n "$first" ] && flaps=$((flaps + 1))
       first=""
