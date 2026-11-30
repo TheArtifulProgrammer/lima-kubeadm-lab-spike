@@ -48,8 +48,8 @@ arp_responders() {
 
 # curl_hostname CLUSTER SRC_POD URL: prints the body, 3 attempts.
 curl_hostname() {
-  local c=$1 src=$2 url=$3 i out=""
-  for i in 1 2 3; do
+  local c=$1 src=$2 url=$3 out=""
+  for _ in 1 2 3; do
     out=$(SSH_TIMEOUT=20 kc "$c" exec "$src" -c client -- curl -sS --max-time 5 "$url" 2>/dev/null || true)
     [ -n "$out" ] && break
     sleep 1

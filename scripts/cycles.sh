@@ -55,7 +55,8 @@ start_all() { # LABEL: cp first (it brings the usernet daemon up), then the rest
 
 # ready_poll CLUSTER TS T0 LABEL: first poll of a >= 20 s run of OK polls, seconds since T0 (-1 on timeout).
 ready_poll() {
-  local c=$1 ts=$2 t0=$3 label=$4 first="" e ok out flaps=0 log="$OUT/cycles/$label-$c.poll"
+  local c=$1 ts=$2 t0=$3 label=$4 first="" e ok out flaps=0 log
+  log="$OUT/cycles/$label-$c.poll"
   : >"$log"
   while :; do
     e=$(since "$t0")
